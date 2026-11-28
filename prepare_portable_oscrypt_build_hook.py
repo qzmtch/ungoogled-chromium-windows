@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Install the portable OSCrypt, device-ID and UI steps into the build copy."""
+"""Install the portable OSCrypt, device-ID and UI post-processors."""
 from __future__ import annotations
 
 import os
@@ -15,6 +15,8 @@ HOOK_BLOCK = '''        # PORTABLE_OSCRYPT_POST_PATCH_HOOK
         subprocess.run([sys.executable, str(_ROOT_DIR / 'normalize_portable_layout_constants.py'), str(source_tree)], check=True)
         subprocess.run([sys.executable, str(_ROOT_DIR / 'normalize_portable_ui_postprocessor.py'), str(_ROOT_DIR)], check=True)
         subprocess.run([sys.executable, str(_ROOT_DIR / 'apply_portable_ui_features.py'), str(source_tree)], check=True)
+        subprocess.run([sys.executable, str(_ROOT_DIR / 'apply_portable_ui_followups.py'), str(source_tree)], check=True)
+        subprocess.run([sys.executable, str(_ROOT_DIR / 'apply_portable_bookmark_appearance.py'), str(source_tree)], check=True)
         subprocess.run([sys.executable, str(_ROOT_DIR / 'fix_portable_ui_compiler.py'), str(source_tree)], check=True)
 '''
 
@@ -38,7 +40,9 @@ def main() -> int:
             root / "normalize_portable_layout_constants.py",
             root / "normalize_portable_ui_postprocessor.py",
             root / "apply_portable_ui_features.py",
+            root / "apply_portable_ui_followups.py",
             root / "fix_portable_ui_compiler.py",
+            root / "apply_portable_bookmark_appearance.py",
         ]
         for path in required:
             if not path.is_file():
@@ -58,8 +62,8 @@ def main() -> int:
             source = source[:line_start] + HOOK_BLOCK + source[next_marker:]
             build_py.write_text(source, encoding="utf-8", newline="\n")
             print(
-                "Updated post-patch hook: OSCrypt, device-ID, layout-anchor normalization, "
-                "UI post-processor anchor compatibility, portable UI, then Chromium 141 UI compile fixes."
+                "Updated post-patch hook: OSCrypt, device ID, source-anchor normalizers, "
+                "portable UI, layout follow-ups, bookmark appearance, and final compiler preflight."
             )
             return 0
 
@@ -71,8 +75,8 @@ def main() -> int:
         source = source.replace(SUBSTITUTE_MARKER, HOOK_BLOCK + SUBSTITUTE_MARKER, 1)
         build_py.write_text(source, encoding="utf-8", newline="\n")
         print(
-            "Installed post-patch hook: OSCrypt, device-ID, layout-anchor normalization, "
-            "UI post-processor anchor compatibility, portable UI, then Chromium 141 UI compile fixes."
+            "Installed post-patch hook: OSCrypt, device ID, source-anchor normalizers, "
+            "portable UI, layout follow-ups, bookmark appearance, and final compiler preflight."
         )
         return 0
     except Exception as exc:
