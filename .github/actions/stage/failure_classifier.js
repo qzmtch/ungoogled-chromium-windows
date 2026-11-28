@@ -7,17 +7,17 @@ const SOURCE_EXTENSIONS = /\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m)$/i;
 const SOURCE_LITERAL_PATTERN = /["']((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m))["']/gi;
 const PATCH_FILE_HEADER_PATTERN = /^\+\+\+\s+([^\s]+)/gm;
 const COMPILER_DIAGNOSTIC_PATTERN = /([A-Za-z0-9_.:+/\\-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m))(?:(?:\(\d+(?:,\d+)?\))|(?::\d+(?::\d+)?)):\s*(?:fatal\s+)?error:/gi;
-
 const POSTPROCESSOR_FILES = [
   'apply_portable_oscrypt.py',
   'apply_portable_device_id.py',
   'apply_portable_ui_features.py',
+  'apply_portable_ui_followups.py',
   'fix_portable_ui_compiler.py',
+  'apply_portable_bookmark_appearance.py',
 ];
-
-// Keep a small fallback for the four C++ files that have already received
-// explicit Chromium-141 compatibility edits. The manifest is normally built
-// from the post-processors and the active Windows patch series below.
+// Keep a small fallback for Chromium sources with historical portable edits.
+// New source ownership is discovered from the post-processors above and the
+// active Windows patch series below.
 const KNOWN_PORTABLE_SOURCES = [
   'chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc',
   'chrome/browser/ui/views/frame/browser_view.cc',
@@ -33,7 +33,6 @@ function normalizeSourcePath(value) {
   if (sourceRootIndex >= 0) {
     normalized = normalized.slice(sourceRootIndex + sourceRootMarker.length);
   }
-
   normalized = normalized.replace(/^[a-z]:/i, '').replace(/^\/+/, '');
   while (normalized.startsWith('../')) normalized = normalized.slice(3);
   while (normalized.startsWith('./')) normalized = normalized.slice(2);
@@ -70,7 +69,7 @@ function addPatchHeaders(contents, ownedSources) {
 }
 
 async function resolvePatchFile(repositoryRoot, seriesPath, entry) {
-  const cleanEntry = entry.replace(/^['"]|['"]$/g, '').replace(/\\/g, '/');
+  const cleanEntry = entry.replace(/^["']|["']$/g, '').replace(/\\/g, '/');
   const basename = path.basename(cleanEntry);
   const candidates = [
     path.resolve(path.dirname(seriesPath), cleanEntry),
@@ -92,16 +91,11 @@ async function resolvePatchFile(repositoryRoot, seriesPath, entry) {
 
 async function collectPortableOwnedSources(repositoryRoot) {
   const ownedSources = new Set();
-
-  // The source transformers are the authoritative manifest for code changed
-  // after the upstream and Windows patch stacks have been applied.
+  // Source transformers are the authoritative manifest for our post-patch code.
   for (const fileName of POSTPROCESSOR_FILES) {
     const contents = await readOptional(path.join(repositoryRoot, fileName));
     if (contents) addSourceLiterals(contents, ownedSources);
   }
-
-  // Also include files touched by the active Windows patch series. These are
-  // our repository's patches, not the upstream ungoogled-chromium patch set.
   const seriesCandidates = [
     path.join(repositoryRoot, 'patches', 'series'),
     path.join(repositoryRoot, 'patches', 'ungoogled-chromium', 'windows', 'series'),
@@ -117,7 +111,6 @@ async function collectPortableOwnedSources(repositoryRoot) {
       break;
     }
   }
-
   let patchFilesRead = 0;
   if (seriesPath && seriesContents) {
     for (const line of seriesContents.split(/\r?\n/)) {
@@ -132,11 +125,9 @@ async function collectPortableOwnedSources(repositoryRoot) {
       }
     }
   }
-
   for (const sourcePath of KNOWN_PORTABLE_SOURCES) {
     ownedSources.add(normalizeSourcePath(sourcePath));
   }
-
   return { ownedSources, patchFilesRead, seriesPath };
 }
 
@@ -144,18 +135,14 @@ function findPortableOwnedSourceErrors(output, ownedSources) {
   const found = new Map();
   COMPILER_DIAGNOSTIC_PATTERN.lastIndex = 0;
   const lines = String(output).split(/\r?\n/);
-
   for (const line of lines) {
     COMPILER_DIAGNOSTIC_PATTERN.lastIndex = 0;
     for (const match of line.matchAll(COMPILER_DIAGNOSTIC_PATTERN)) {
       const sourcePath = normalizeSourcePath(match[1]);
       if (!ownedSources.has(sourcePath)) continue;
-      if (!found.has(sourcePath)) {
-        found.set(sourcePath, line.trim().slice(-1200));
-      }
+      if (!found.has(sourcePath)) found.set(sourcePath, line.trim().slice(-1200));
     }
   }
-
   return Array.from(found, ([sourcePath, diagnostic]) => ({ sourcePath, diagnostic }));
 }
 
