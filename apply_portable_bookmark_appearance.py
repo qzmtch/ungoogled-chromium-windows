@@ -96,29 +96,79 @@ def find_function_bounds(source: str, signature: str, label: str) -> tuple[int, 
     raise RuntimeError(f"{label}: function body braces are unbalanced")
 
 
+def find_matching_brace(source: str, open_brace: int, label: str) -> int:
+    depth = 0
+    i = open_brace
+    state = "code"
+    quote = ""
+    while i < len(source):
+        ch = source[i]
+        nxt = source[i + 1] if i + 1 < len(source) else ""
+        if state == "code":
+            if ch == "/" and nxt == "/":
+                state = "line_comment"
+                i += 2
+                continue
+            if ch == "/" and nxt == "*":
+                state = "block_comment"
+                i += 2
+                continue
+            if ch in ('"', "'"):
+                quote = ch
+                state = "quoted"
+                i += 1
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return i
+        elif state == "line_comment":
+            if ch == "\n":
+                state = "code"
+        elif state == "block_comment":
+            if ch == "*" and nxt == "/":
+                state = "code"
+                i += 2
+                continue
+        elif state == "quoted":
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                state = "code"
+        i += 1
+    raise RuntimeError(f"{label}: matching closing brace was not found")
+
+
 def insert_public_class_method(
     source: str, class_name: str, marker: str, method_code: str, label: str
 ) -> str:
     if marker in source:
         return source
     class_match = re.search(
-        rf"(?m)^class {re.escape(class_name)}\s*:", source
+        rf"(?m)^class {re.escape(class_name)}(?:\s+final)?\s*:", source
     )
     if not class_match:
         raise RuntimeError(f"{label}: class {class_name} was not found")
     class_start = class_match.start()
-    class_end = source.find("\n};", class_start)
-    if class_end < 0:
-        raise RuntimeError(f"{label}: class {class_name} closing brace was not found")
+    open_brace = source.find("{", class_match.end())
+    if open_brace < 0:
+        raise RuntimeError(f"{label}: class {class_name} opening brace was not found")
+    class_end = find_matching_brace(source, open_brace, f"{label}: {class_name}")
+    # Some Chromium revisions expose this helper class without a private section.
+    # Insert before the first private section when present, otherwise before the
+    # class closing brace (the method remains public).
     private_matches = list(
         re.finditer(r"(?m)^[ \t]*private:[ \t]*$", source[class_start:class_end])
     )
-    if len(private_matches) != 1:
-        raise RuntimeError(
-            f"{label}: expected one private section in {class_name}, found {len(private_matches)}"
-        )
-    private_at = class_start + private_matches[0].start()
-    return source[:private_at] + method_code + source[private_at:]
+    insert_at = (
+        class_start + private_matches[0].start()
+        if private_matches
+        else class_end
+    )
+    return source[:insert_at] + method_code + source[insert_at:]
 
 
 def patch_editor_header(root: Path) -> None:
@@ -459,31 +509,114 @@ bool BookmarkEditorView::SavePortableBookmarkAppearance() {
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
+def extract_method_declaration(source: str, method_name: str, label: str) -> re.Match[str]:
+    pattern = re.compile(
+        rf"(?ms)^(?P<indent>[ \t]*)(?:virtual )?void {re.escape(method_name)}\("
+        rf"(?P<params>.*?)\)\s*(?P<tail>override;|= 0;|\{{\}})"
+    )
+    matches = list(pattern.finditer(source))
+    if len(matches) != 1:
+        raise RuntimeError(
+            f"{label}: expected exactly one {method_name} declaration, found {len(matches)}"
+        )
+    return matches[0]
+
+
+def add_include_to_include_block(source: str, include: str, label: str) -> str:
+    if include in source:
+        return source
+    matches = list(re.finditer(r"(?m)^#include .+$", source))
+    if not matches:
+        raise RuntimeError(f"{label}: no include block was found")
+    insert_at = matches[-1].end()
+    return source[:insert_at] + "\n" + include.rstrip("\n") + source[insert_at:]
+
+
+def patch_merged_surface_meta_observer(root: Path, bar_header: str) -> str:
+    observer_rel = "chrome/browser/bookmarks/bookmark_merged_surface_service_observer.h"
+    service_h_rel = "chrome/browser/bookmarks/bookmark_merged_surface_service.h"
+    service_cc_rel = "chrome/browser/bookmarks/bookmark_merged_surface_service.cc"
+
+    observer_path, observer_header = read_source(root, observer_rel)
+    if "BookmarkMetaInfoChanged(" not in observer_header:
+        node_changed = extract_method_declaration(
+            observer_header, "BookmarkNodeChanged", f"{observer_rel}: callback"
+        )
+        indent = node_changed.group("indent")
+        params = node_changed.group("params")
+        addition = (
+            f"\n{indent}// Invoked when bookmark metadata changes.\n"
+            f"{indent}virtual void BookmarkMetaInfoChanged({params}) {{}}"
+        )
+        observer_header = (
+            observer_header[:node_changed.end()] + addition + observer_header[node_changed.end():]
+        )
+    write_if_changed(observer_path, observer_path.read_text(encoding="utf-8"), observer_header)
+
+    service_h_path, service_header = read_source(root, service_h_rel)
+    if "BookmarkMetaInfoChanged(" not in service_header:
+        node_changed = extract_method_declaration(
+            service_header, "BookmarkNodeChanged", f"{service_h_rel}: model observer callback"
+        )
+        addition = node_changed.group(0).replace(
+            "BookmarkNodeChanged", "BookmarkMetaInfoChanged", 1
+        )
+        service_header = (
+            service_header[:node_changed.end()] + "\n" + addition + service_header[node_changed.end():]
+        )
+    write_if_changed(service_h_path, service_h_path.read_text(encoding="utf-8"), service_header)
+
+    service_cc_path, service_source = read_source(root, service_cc_rel)
+    if "BookmarkMergedSurfaceService::BookmarkMetaInfoChanged(" not in service_source:
+        signature = "void BookmarkMergedSurfaceService::BookmarkNodeChanged("
+        start, end = find_function_bounds(
+            service_source, signature, f"{service_cc_rel}: BookmarkNodeChanged"
+        )
+        original = service_source[start:end]
+        brace = original.find("{")
+        method_signature = original[:brace].replace(
+            "BookmarkNodeChanged", "BookmarkMetaInfoChanged", 1
+        )
+        callback = (
+            method_signature
+            + "{\n  for (auto& observer : observers_) {\n"
+            + "    observer.BookmarkMetaInfoChanged(node);\n"
+            + "  }\n}"
+        )
+        service_source = service_source[:end] + "\n\n" + callback + service_source[end:]
+    write_if_changed(service_cc_path, service_cc_path.read_text(encoding="utf-8"), service_source)
+
+    if "BookmarkMetaInfoChanged(" not in bar_header:
+        node_changed = extract_method_declaration(
+            bar_header, "BookmarkNodeChanged", "bookmark_bar_view.h: merged observer callback"
+        )
+        addition = node_changed.group(0).replace(
+            "BookmarkNodeChanged", "BookmarkMetaInfoChanged", 1
+        )
+        bar_header = bar_header[:node_changed.end()] + "\n" + addition + bar_header[node_changed.end():]
+    return bar_header
+
+
+def patch_legacy_bookmark_model_observer(bar_header: str) -> str:
+    if "BookmarkMetaInfoChanged(" in bar_header:
+        return bar_header
+    node_changed = extract_method_declaration(
+        bar_header, "BookmarkNodeChanged", "bookmark_bar_view.h: legacy observer callback"
+    )
+    addition = node_changed.group(0).replace(
+        "BookmarkNodeChanged", "BookmarkMetaInfoChanged", 1
+    )
+    return bar_header[:node_changed.end()] + "\n" + addition + bar_header[node_changed.end():]
+
+
 def patch_bookmark_bar(root: Path) -> None:
     rel_h = "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"
     path_h, header = read_source(root, rel_h)
-    if "BookmarkMetaInfoChanged(BookmarkModel* model" not in header and \
-       "BookmarkMetaInfoChanged(bookmarks::BookmarkModel* model" not in header:
-        observer_pattern = re.compile(
-            r"(?m)^(?P<indent>[ \t]*)void BookmarkNodeChanged\("
-            r"(?P<model>(?:bookmarks::)?BookmarkModel)\* model,\s*"
-            r"const (?P<node>(?:bookmarks::)?BookmarkNode)\* node\) override;\s*$"
-        )
-        matches = list(observer_pattern.finditer(header))
-        if len(matches) != 1:
-            raise RuntimeError(
-                f"{rel_h}: expected one BookmarkNodeChanged observer declaration, found {len(matches)}"
-            )
-        match = matches[0]
-        indent = match.group("indent")
-        model_type = match.group("model")
-        node_type = match.group("node")
-        addition = match.group(0) + "\n" + (
-            f"{indent}// PORTABLE_BOOKMARK_APPEARANCE_OBSERVER\n"
-            f"{indent}void BookmarkMetaInfoChanged({model_type}* model,\n"
-            f"{indent}                               const {node_type}* node) override;"
-        )
-        header = header[:match.start()] + addition + header[match.end():]
+    merged_surface = "BookmarkMergedSurfaceServiceObserver" in header
+    if merged_surface:
+        header = patch_merged_surface_meta_observer(root, header)
+    else:
+        header = patch_legacy_bookmark_model_observer(header)
     write_if_changed(path_h, path_h.read_text(encoding="utf-8"), header)
 
     rel = "chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc"
@@ -578,13 +711,54 @@ def patch_bookmark_bar(root: Path) -> None:
             f"{rel}: BookmarkMenuButtonBase font method"
         )
     else:
-        raise RuntimeError(f"{rel}: BookmarkMenuButtonBase class was not found")
+        # Newer Chromium revisions moved this class into its own header.
+        rel_menu_h = "chrome/browser/ui/views/bookmarks/bookmark_menu_button_base.h"
+        menu_path, menu_header = read_source(root, rel_menu_h)
+        menu_header = add_include_to_include_block(
+            menu_header, '#include "ui/gfx/font.h"\n',
+            f"{rel_menu_h}: gfx font include"
+        )
+        menu_header = add_include_to_include_block(
+            menu_header, '#include "ui/views/controls/label.h"\n',
+            f"{rel_menu_h}: Views label include"
+        )
+        menu_header = insert_public_class_method(
+            menu_header, "BookmarkMenuButtonBase",
+            "PORTABLE_BOOKMARK_APPEARANCE_MENU_FONT_METHOD", menu_method,
+            f"{rel_menu_h}: BookmarkMenuButtonBase font method"
+        )
+        write_if_changed(menu_path, menu_path.read_text(encoding="utf-8"), menu_header)
+        menu_base_include = '#include "chrome/browser/ui/views/bookmarks/bookmark_menu_button_base.h"\n'
+        if menu_base_include not in source:
+            source = add_include(
+                source, menu_base_include, main_include,
+                f"{rel}: bookmark menu button base include"
+            )
 
-    # The observer callback recreates the button so removing a customization
-    # restores stock font/background/image state without leaving stale styling.
+    # Metadata changes are forwarded through the merged surface service when
+    # the current Chromium revision uses that architecture. Recreate just the
+    # affected bar button to reset any property removed by the user.
     if "PORTABLE_BOOKMARK_APPEARANCE_OBSERVER_IMPL" not in source:
-        anchor = "void BookmarkBarView::BookmarkNodeFaviconChanged(BookmarkModel* model,\n"
-        callback = '''// PORTABLE_BOOKMARK_APPEARANCE_OBSERVER_IMPL
+        if merged_surface:
+            callback = '''// PORTABLE_BOOKMARK_APPEARANCE_OBSERVER_IMPL
+void BookmarkBarView::BookmarkMetaInfoChanged(const bookmarks::BookmarkNode* node) {
+  auto it = std::find_if(bookmark_buttons_.begin(), bookmark_buttons_.end(),
+                         [node](const auto& entry) { return entry.second == node; });
+  if (it == bookmark_buttons_.end()) {
+    return;
+  }
+  const size_t index = static_cast<size_t>(it - bookmark_buttons_.begin());
+  RemoveBookmarkButton(index);
+  InsertBookmarkButtonAtIndex(CreateBookmarkButton(node, index), index);
+  LayoutAndPaint();
+}
+
+'''
+            anchor = "void BookmarkBarView::BookmarkNodeChanged("
+        else:
+            # Keep compatibility with the older direct BookmarkModelObserver
+            # implementation used by earlier Chromium branches.
+            callback = '''// PORTABLE_BOOKMARK_APPEARANCE_OBSERVER_IMPL
 void BookmarkBarView::BookmarkMetaInfoChanged(BookmarkModel* model,
                                              const BookmarkNode* node) {
   if (!model || !node || node->parent() != model->bookmark_bar_node()) {
@@ -602,17 +776,16 @@ void BookmarkBarView::BookmarkMetaInfoChanged(BookmarkModel* model,
 }
 
 '''
-        source = replace_once_or_present(
-            source, anchor, callback + anchor, f"{rel}: meta info observer implementation"
-        )
+            anchor = "void BookmarkBarView::BookmarkNodeChanged("
+        _, callback_end = find_function_bounds(source, anchor, f"{rel}: BookmarkNodeChanged")
+        source = source[:callback_end] + "\n\n" + callback + source[callback_end:]
 
     # Apply project-owned per-node styles after favicon and built-in JS/data
     # icon selection, making an explicit user icon the highest-priority choice.
     if "PORTABLE_BOOKMARK_APPEARANCE_RENDER" not in source:
-        configure_signature = "void BookmarkBarView::ConfigureButton(const BookmarkNode* node,\n"
+        configure_signature = "void BookmarkBarView::ConfigureButton("
         start, end = find_function_bounds(source, configure_signature, f"{rel}: ConfigureButton")
         body = source[start:end]
-        closing = "  button->SetMaxSize(gfx::Size(kMaxButtonWidth, 0));\n"
         appearance = r'''  // PORTABLE_BOOKMARK_APPEARANCE_RENDER
   auto read_appearance = [node](const char* key) {
     std::string value;
@@ -728,9 +901,10 @@ void BookmarkBarView::BookmarkMetaInfoChanged(BookmarkModel* model,
     }
   }
 '''
-        if body.count(closing) != 1:
-            raise RuntimeError(f"{rel}: expected one end-of-ConfigureButton anchor")
-        body = body.replace(closing, closing + appearance, 1)
+        close_at = body.rfind("}")
+        if close_at < 0:
+            raise RuntimeError(f"{rel}: ConfigureButton closing brace was not found")
+        body = body[:close_at].rstrip() + "\n\n" + appearance + "\n" + body[close_at:]
         source = source[:start] + body + source[end:]
     else:
         if "portable.appearance.icon_file" not in source or "CreateRoundedRectBackground" not in source:
