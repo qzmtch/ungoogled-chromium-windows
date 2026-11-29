@@ -430,13 +430,12 @@ bool BookmarkEditorView::SavePortableBookmarkAppearance() {
   } else {
     const base::FilePath source_icon =
         base::FilePath::FromUTF16Unsafe(portable_icon_path_->GetText());
-    int64_t icon_size = 0;
+    const auto icon_size = base::GetFileSize(source_icon);
     std::string png_data;
     const bool is_png_extension =
-        base::EqualsCaseInsensitiveASCII(source_icon.Extension().AsUTF8Unsafe(), ".png");
-    if (!source_icon.IsAbsolute() || !is_png_extension ||
-        !base::GetFileSize(source_icon, &icon_size) ||
-        icon_size < 24 || icon_size > 2 * 1024 * 1024 ||
+        source_icon.MatchesExtension(FILE_PATH_LITERAL(".png"));
+    if (!source_icon.IsAbsolute() || !is_png_extension || !icon_size ||
+        *icon_size < 24 || *icon_size > 2 * 1024 * 1024 ||
         !base::ReadFileToString(source_icon, &png_data) ||
         png_data.size() < 24 ||
         static_cast<unsigned char>(png_data[0]) != 0x89 ||
@@ -625,6 +624,7 @@ def patch_bookmark_bar(root: Path) -> None:
     for include in (
         '#include <algorithm>\n',
         '#include <stdint.h>\n',
+        '#include "base/containers/span.h"\n',
         '#include "base/files/file_path.h"\n',
         '#include "base/files/file_util.h"\n',
         '#include "base/strings/string_number_conversions.h"\n',
@@ -884,15 +884,17 @@ void BookmarkBarView::BookmarkMetaInfoChanged(BookmarkModel* model,
         browser_ && browser_->profile()) {
       const base::FilePath icon_path = browser_->profile()->GetPath().DirName()
           .AppendASCII("BookmarkIcons").AppendASCII(icon_name);
-      int64_t icon_size = 0;
+      const auto icon_size = base::GetFileSize(icon_path);
       std::string png_data;
-      if (base::GetFileSize(icon_path, &icon_size) && icon_size > 8 &&
-          icon_size <= 2 * 1024 * 1024 &&
+      if (icon_size && *icon_size > 8 &&
+          *icon_size <= 2 * 1024 * 1024 &&
           base::ReadFileToString(icon_path, &png_data) && png_data.size() >= 8 &&
           static_cast<unsigned char>(png_data[0]) == 0x89 &&
           png_data.substr(1, 3) == "PNG") {
         gfx::Image custom_icon = gfx::Image::CreateFrom1xPNGBytes(
-            reinterpret_cast<const unsigned char*>(png_data.data()), png_data.size());
+            base::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(png_data.data()),
+                png_data.size()));
         if (!custom_icon.IsEmpty()) {
           button->SetImageModel(views::Button::STATE_NORMAL,
                                 ui::ImageModel::FromImage(custom_icon));
