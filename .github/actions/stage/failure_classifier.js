@@ -2,7 +2,6 @@
 
 const fs = require('fs').promises;
 const path = require('path');
-
 const SOURCE_EXTENSIONS = /\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m)$/i;
 const SOURCE_LITERAL_PATTERN = /["']((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m))["']/gi;
 const PATCH_FILE_HEADER_PATTERN = /^\+\+\+\s+([^\s]+)/gm;
@@ -12,19 +11,23 @@ const POSTPROCESSOR_FILES = [
   'apply_portable_device_id.py',
   'apply_portable_ui_features.py',
   'apply_portable_ui_followups.py',
+  'apply_portable_ui_runtime_fixes.py',
   'fix_portable_ui_compiler.py',
   'apply_portable_bookmark_appearance.py',
+  'apply_portable_bookmark_editor_window.py',
 ];
 // Keep a small fallback for Chromium sources with historical portable edits.
 // New source ownership is discovered from the post-processors above and the
 // active Windows patch series below.
 const KNOWN_PORTABLE_SOURCES = [
   'chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc',
+  'chrome/browser/ui/views/bookmarks/bookmark_editor_view.cc',
+  'chrome/browser/ui/views/bookmarks/bookmark_editor_view.h',
   'chrome/browser/ui/views/frame/browser_view.cc',
   'chrome/browser/ui/views/frame/browser_view.h',
+  'chrome/browser/ui/views/tabs/tab.cc',
   'chrome/browser/ui/bookmarks/bookmark_context_menu_controller.cc',
 ];
-
 function normalizeSourcePath(value) {
   let normalized = String(value).replace(/\\/g, '/');
   const lower = normalized.toLowerCase();
@@ -39,7 +42,6 @@ function normalizeSourcePath(value) {
   if (normalized.toLowerCase().startsWith('src/')) normalized = normalized.slice(4);
   return normalized.toLowerCase();
 }
-
 async function readOptional(filePath) {
   try {
     return await fs.readFile(filePath, 'utf8');
@@ -56,7 +58,6 @@ function addSourceLiterals(contents, ownedSources) {
     if (SOURCE_EXTENSIONS.test(sourcePath)) ownedSources.add(sourcePath);
   }
 }
-
 function addPatchHeaders(contents, ownedSources) {
   PATCH_FILE_HEADER_PATTERN.lastIndex = 0;
   for (const match of contents.matchAll(PATCH_FILE_HEADER_PATTERN)) {
@@ -67,7 +68,6 @@ function addPatchHeaders(contents, ownedSources) {
     if (SOURCE_EXTENSIONS.test(sourcePath)) ownedSources.add(sourcePath);
   }
 }
-
 async function resolvePatchFile(repositoryRoot, seriesPath, entry) {
   const cleanEntry = entry.replace(/^["']|["']$/g, '').replace(/\\/g, '/');
   const basename = path.basename(cleanEntry);
@@ -88,7 +88,6 @@ async function resolvePatchFile(repositoryRoot, seriesPath, entry) {
   }
   return null;
 }
-
 async function collectPortableOwnedSources(repositoryRoot) {
   const ownedSources = new Set();
   // Source transformers are the authoritative manifest for our post-patch code.
@@ -130,7 +129,6 @@ async function collectPortableOwnedSources(repositoryRoot) {
   }
   return { ownedSources, patchFilesRead, seriesPath };
 }
-
 function findPortableOwnedSourceErrors(output, ownedSources) {
   const found = new Map();
   COMPILER_DIAGNOSTIC_PATTERN.lastIndex = 0;
@@ -145,7 +143,6 @@ function findPortableOwnedSourceErrors(output, ownedSources) {
   }
   return Array.from(found, ([sourcePath, diagnostic]) => ({ sourcePath, diagnostic }));
 }
-
 module.exports = {
   collectPortableOwnedSources,
   findPortableOwnedSourceErrors,
