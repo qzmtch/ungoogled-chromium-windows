@@ -28,7 +28,6 @@ def verify_chromium_version(root: Path) -> None:
     path = root / "chrome/VERSION"
     if not path.is_file():
         raise RuntimeError("chrome/VERSION not found; refusing to apply a version-specific fix")
-
     values: dict[str, int] = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         match = re.fullmatch(r"(MAJOR|MINOR|BUILD|PATCH)=(\d+)", line.strip())
@@ -54,7 +53,6 @@ def ensure_include(source: str, include: str, anchors: tuple[str, ...], label: s
             return source.replace(anchor, include + anchor, 1)
         if count > 1:
             raise RuntimeError(f"{label}: include anchor is ambiguous ({count} matches): {anchor.strip()}")
-
     raise RuntimeError(f"{label}: no known include anchor was found for {include.strip()}")
 
 
@@ -64,7 +62,6 @@ def fix_bookmark_icons(root: Path) -> None:
     required_marker = "PORTABLE_UI_BOOKMARK_SCHEME_COLORS"
     if required_marker not in source:
         raise RuntimeError(f"{relative}: portable bookmark color block was not found")
-
     source = ensure_include(
         source,
         '#include "components/vector_icons/vector_icons.h"\n',
@@ -74,7 +71,6 @@ def fix_bookmark_icons(root: Path) -> None:
         ),
         relative,
     )
-
     custom_icon = "kPortableJavascriptBookmarkIcon"
     legacy_icon = "vector_icons::kCodeIcon"
     if custom_icon in source:
@@ -99,7 +95,6 @@ def fix_bookmark_icons(root: Path) -> None:
         for item in custom_requirements:
             if item not in source:
                 raise RuntimeError(f"{relative}: custom JS bookmark icon is incomplete: {item}")
-
         # Chromium 141's gfx::VectorIconRep contains one raw_span<const
         # PathElement> member. A pointer-plus-size aggregate initializer
         # compiles on older Chromium branches but is invalid here.
@@ -118,40 +113,113 @@ def fix_bookmark_icons(root: Path) -> None:
             f"{relative}: neither the custom JS lettermark ({custom_icon}) nor the legacy "
             f"{legacy_icon} reference was found"
         )
-
     if "vector_icons::kDatabaseIcon" not in source:
         raise RuntimeError(f"{relative}: expected data: bookmark icon is missing: vector_icons::kDatabaseIcon")
 
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
+def find_cpp_function_bounds(source: str, signature: str, label: str) -> tuple[int, int]:
+    """Locate one C++ function by signature and return its [start, end) bounds."""
+    matches = [match.start() for match in re.finditer(re.escape(signature), source)]
+    if len(matches) != 1:
+        raise RuntimeError(f"{label}: expected one function signature, found {len(matches)}")
+
+    start = matches[0]
+    opening_brace = source.find("{", start + len(signature))
+    if opening_brace < 0:
+        raise RuntimeError(f"{label}: opening brace was not found")
+
+    depth = 0
+    state = "code"
+    quote = ""
+    index = opening_brace
+    while index < len(source):
+        char = source[index]
+        following = source[index + 1] if index + 1 < len(source) else ""
+
+        if state == "code":
+            if char == "/" and following == "/":
+                state = "line_comment"
+                index += 2
+                continue
+            if char == "/" and following == "*":
+                state = "block_comment"
+                index += 2
+                continue
+            if char in ('"', "'"):
+                state = "quoted"
+                quote = char
+                index += 1
+                continue
+            if char == "{":
+                depth += 1
+            elif char == "}":
+                depth -= 1
+                if depth == 0:
+                    return start, index + 1
+        elif state == "line_comment":
+            if char == "\n":
+                state = "code"
+        elif state == "block_comment":
+            if char == "*" and following == "/":
+                state = "code"
+                index += 2
+                continue
+        else:  # quoted string or character literal
+            if char == "\\":
+                index += 2
+                continue
+            if char == quote:
+                state = "code"
+
+        index += 1
+
+    raise RuntimeError(f"{label}: function braces are unbalanced")
+
+
 def fix_bookmark_bar_mouse_events(root: Path) -> None:
     relative = "chrome/browser/ui/views/frame/browser_view.cc"
     path, source = read_source(root, relative)
     marker = "PORTABLE_BOOKMARK_BAR_AUTOHIDE_MOUSE_EVENT"
-    if marker not in source:
-        raise RuntimeError(f"{relative}: bookmark-bar auto-hide mouse handler was not found")
+    if source.count(marker) != 1:
+        raise RuntimeError(
+            f"{relative}: expected one bookmark-bar auto-hide mouse-handler marker, "
+            f"found {source.count(marker)}"
+        )
+
+    signature = "void BrowserView::OnMouseEvent(ui::MouseEvent* event)"
+    start, end = find_cpp_function_bounds(source, signature, f"{relative}: OnMouseEvent")
+    function_source = source[start:end]
+    if marker not in function_source:
+        raise RuntimeError(f"{relative}: auto-hide marker is not inside BrowserView::OnMouseEvent")
+
+    # Scope the enum compatibility conversion to the legacy auto-hide handler.
+    # The new EventMonitor and OnEvent implementation legitimately use the
+    # same scoped EventType identifiers elsewhere in this translation unit.
     replacements = (
         ("ui::ET_MOUSE_MOVED", "ui::EventType::kMouseMoved"),
         ("ui::ET_MOUSE_ENTERED", "ui::EventType::kMouseEntered"),
     )
     for old, new in replacements:
-        old_count = source.count(old)
-        new_count = source.count(new)
+        old_count = function_source.count(old)
+        new_count = function_source.count(new)
         if old_count == 1 and new_count == 0:
-            source = source.replace(old, new, 1)
+            function_source = function_source.replace(old, new, 1)
         elif old_count == 0 and new_count == 1:
-            # Already corrected; keep the operation idempotent.
+            # This handler has already been migrated; preserve idempotence.
             pass
         else:
             raise RuntimeError(
-                f"{relative}: expected one occurrence of either {old!r} or {new!r}; "
-                f"found old={old_count}, new={new_count}"
+                f"{relative}: expected one occurrence of either {old!r} or {new!r} "
+                f"inside BrowserView::OnMouseEvent; found old={old_count}, new={new_count}"
             )
-    if "ui::ET_MOUSE_MOVED" in source or "ui::ET_MOUSE_ENTERED" in source:
-        raise RuntimeError(f"{relative}: obsolete unscoped mouse event identifiers remain")
 
-    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+    if "ui::ET_MOUSE_MOVED" in function_source or "ui::ET_MOUSE_ENTERED" in function_source:
+        raise RuntimeError(f"{relative}: obsolete unscoped mouse event identifiers remain in OnMouseEvent")
+
+    updated = source[:start] + function_source + source[end:]
+    write_if_changed(path, path.read_text(encoding="utf-8"), updated)
 
 
 def fix_redundant_event_handler_base(root: Path) -> None:
@@ -170,14 +238,12 @@ def fix_redundant_event_handler_base(root: Path) -> None:
             f"{relative}: found {len(matches)} direct ui::EventHandler base declarations"
         )
     # Zero matches means this cleanup has already been applied.
-
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
 def fix_bookmark_context_menu_browser_window(root: Path) -> None:
     relative = "chrome/browser/ui/bookmarks/bookmark_context_menu_controller.cc"
     path, source = read_source(root, relative)
-
     marker = "PORTABLE_BOOKMARK_BAR_AUTOHIDE_EXECUTE"
     call = "browser_->window()->BookmarkBarStateChanged("
     if marker not in source or call not in source:
