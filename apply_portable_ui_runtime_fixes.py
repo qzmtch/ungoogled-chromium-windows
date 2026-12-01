@@ -86,13 +86,13 @@ def patch_tab_metrics(root: Path) -> None:
     rel = "chrome/browser/ui/layout_constants.cc"
     _, source = read_source(root, rel)
     tab_case = re.compile(
-        r"(?ms)^\s*case\s+TAB_HEIGHT:\s*\{?(?:(?!^\s*case\s+).)*?^\s*return\s+([^;]+);"
+        r"(?ms)^[ \t]*case[ \t]+TAB_HEIGHT:[ \t]*(?:\{[ \t]*)?(?:(?!^[ \t]*case[ \t]+).)*?^[ \t]*return[ \t]+([^;]+);"
     )
     matches = list(tab_case.finditer(source))
     if len(matches) != 1 or " - 2) : (" not in matches[0].group(1):
         raise RuntimeError(f"{rel}: expected the established compact TAB_HEIGHT -2 DIP expression")
     strip_case = re.compile(
-        r"(?ms)^\s*case\s+TAB_STRIP_PADDING:\s*\n\s*return\s+([^;]+);"
+        r"(?ms)^[ \t]*case[ \t]+TAB_STRIP_PADDING:[ \t]*\n[ \t]*return[ \t]+([^;]+);"
     )
     strip_matches = list(strip_case.finditer(source))
     if len(strip_matches) != 1 or "IsPortableCompactUiEnabled()) ? 1 : (" not in strip_matches[0].group(1):
@@ -107,7 +107,7 @@ def patch_tab_visibility_threshold(root: Path) -> None:
         '#include "ui/base/pointer/touch_ui_controller.h"\n',
     ):
         if include not in source:
-            anchor = "#include \"chrome/browser/ui/tabs/tab_style.h\"\n"
+            anchor = '#include "chrome/browser/ui/tabs/tab_style.h"\n'
             if anchor not in source:
                 raise RuntimeError(f"{rel}: required include anchor missing for {include.strip()}")
             source = source.replace(anchor, include + anchor, 1)
@@ -261,6 +261,47 @@ def patch_browser_view_header(root: Path) -> None:
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
+def remove_legacy_event_target_registration(source: str, rel: str) -> str:
+    """Remove the legacy registration without assuming the marker is adjacent.
+
+    apply_portable_ui_features.py inserts InitializePortableCompactUiPref()
+    between the registration marker and its if-block. The old implementation
+    matched the marker and if-block as one literal string, so this valid
+    inter-processor insertion broke the migration. Keep the compact-pref call;
+    remove the marker and registration block independently, scoped to
+    BrowserView::AddedToWidget().
+    """
+    added_sig = "void BrowserView::AddedToWidget() {"
+    added_start, added_end = find_function_bounds(source, added_sig, f"{rel}: AddedToWidget")
+    added_body = source[added_start:added_end]
+
+    marker = "  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER\n"
+    legacy_block = '''  if (!portable_bookmark_bar_event_target_ && GetWidget() &&
+      GetWidget()->GetNativeView()) {
+    portable_bookmark_bar_event_target_ = GetWidget()->GetNativeView();
+    portable_bookmark_bar_event_target_->AddPreTargetHandler(this);
+  }
+'''
+
+    marker_count = added_body.count(marker)
+    legacy_count = added_body.count(legacy_block)
+
+    if marker_count == 0 and legacy_count == 0:
+        # Already migrated (or the processor has already run successfully).
+        return source
+    if marker_count != 1 or legacy_count != 1:
+        raise RuntimeError(
+            f"{rel}: legacy EventTarget registration is incomplete or ambiguous "
+            f"(marker={marker_count}, registration={legacy_count}); refusing partial migration"
+        )
+
+    # Remove the marker and registration separately. Other lines between them,
+    # especially InitializePortableCompactUiPref(), are intentionally retained.
+    added_body = added_body.replace(marker, "", 1)
+    added_body = added_body.replace(legacy_block, "", 1)
+    return source[:added_start] + added_body + source[added_end:]
+
+
 def patch_browser_view_source(root: Path) -> None:
     rel = "chrome/browser/ui/views/frame/browser_view.cc"
     path, source = read_source(root, rel)
@@ -316,7 +357,6 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
   PreferredSizeChanged();
   InvalidateLayout();
 }
-
 '''
         source = source[:compact_start] + callback + source[compact_start:]
 
@@ -374,22 +414,12 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
       BookmarkBar::ANIMATE_STATE_CHANGE);
   InvalidateLayout();
 }
-
 '''
         source = source[:on_mouse_start] + on_event + source[on_mouse_start:]
 
     # Remove the old handler registration; EventMonitor now observes the full window.
-    old_register = '''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER
-  if (!portable_bookmark_bar_event_target_ && GetWidget() &&
-      GetWidget()->GetNativeView()) {
-    portable_bookmark_bar_event_target_ = GetWidget()->GetNativeView();
-    portable_bookmark_bar_event_target_->AddPreTargetHandler(this);
-  }
-'''
-    if old_register in source:
-        source = source.replace(old_register, "", 1)
-    elif "PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER" in source:
-        raise RuntimeError(f"{rel}: old EventTarget registration block changed; refusing partial migration")
+    source = remove_legacy_event_target_registration(source, rel)
+
     old_unregister = '''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER
   if (portable_bookmark_bar_event_target_) {
     portable_bookmark_bar_event_target_->RemovePreTargetHandler(this);
