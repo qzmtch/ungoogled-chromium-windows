@@ -86,6 +86,23 @@ def ensure_include(source: str, include: str, anchor: str, label: str) -> str:
     return replace_once(source, anchor, anchor + include, label)
 
 
+def verify_dialog_delegate_passkey_api(root: Path) -> None:
+    rel = "ui/views/window/dialog_delegate.h"
+    _path, source = read_source(root, rel)
+    required = (
+        "using DdvPassKey = base::PassKey<DialogDelegateView>;",
+        "explicit DialogDelegateView(DdvPassKey)",
+        "static DdvPassKey CreatePassKey()",
+        "friend class ::BookmarkEditorView;",
+    )
+    for item in required:
+        if item not in source:
+            raise RuntimeError(
+                f"{rel}: expected Chromium 141 DialogDelegateView friend/passkey API; "
+                f"missing {item!r}. Refusing an unsafe dialog-constructor rewrite."
+            )
+
+
 def patch_header(root: Path) -> None:
     rel = "chrome/browser/ui/views/bookmarks/bookmark_editor_view.h"
     path, source = read_source(root, rel)
@@ -124,10 +141,11 @@ class PortableBookmarkAppearanceDialog final
     : public views::DialogDelegateView {
  public:
   PortableBookmarkAppearanceDialog(
+      views::DialogDelegateView::DdvPassKey pass_key,
       std::unique_ptr<views::View> controls,
       base::RepeatingCallback<bool()> save_callback,
       base::OnceClosure close_callback)
-      : views::DialogDelegateView(views::DialogDelegateView::CreatePassKey()) {
+      : views::DialogDelegateView(std::move(pass_key)) {
     SetTitle(u"Оформление закладки");
     SetModalType(ui::mojom::ModalType::kWindow);
     SetCanResize(true);
@@ -271,7 +289,11 @@ void BookmarkEditorView::TogglePortableBookmarkAppearancePanel() {
     return;
   }
   portable_appearance_dialog_open_ = true;
+  // BookmarkEditorView is an existing DialogDelegateView friend in Chromium 141.
+  // Create the private passkey here, in the authorized friend member function,
+  // then pass it to the separate dialog subclass.
   auto* dialog = new PortableBookmarkAppearanceDialog(
+      views::DialogDelegateView::CreatePassKey(),
       std::move(controls),
       base::BindRepeating(
           &BookmarkEditorView::SavePortableBookmarkAppearance,
@@ -312,7 +334,9 @@ void BookmarkEditorView::OnPortableBookmarkAppearanceDialogClosed() {
         "SetAcceptCallbackWithClose(",
         "SetCloseCallback(",
         "ClipHeightTo(220, 430)",
-        "views::DialogDelegateView::CreatePassKey()",
+        "views::DialogDelegateView::DdvPassKey pass_key",
+        ": views::DialogDelegateView(std::move(pass_key))",
+        "views::DialogDelegateView::CreatePassKey(),",
     )
     for item in required:
         if item not in source:
@@ -329,6 +353,7 @@ def main() -> int:
         root = Path(sys.argv[1]).resolve()
         if not (root / "chrome/VERSION").is_file():
             raise RuntimeError(f"Not a Chromium source tree: {root}")
+        verify_dialog_delegate_passkey_api(root)
         patch_header(root)
         patch_source(root)
         print(
