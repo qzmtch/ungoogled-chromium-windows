@@ -262,19 +262,10 @@ def patch_browser_view_header(root: Path) -> None:
 
 
 def remove_legacy_event_target_registration(source: str, rel: str) -> str:
-    """Remove the legacy registration without assuming the marker is adjacent.
-
-    apply_portable_ui_features.py inserts InitializePortableCompactUiPref()
-    between the registration marker and its if-block. The old implementation
-    matched the marker and if-block as one literal string, so this valid
-    inter-processor insertion broke the migration. Keep the compact-pref call;
-    remove the marker and registration block independently, scoped to
-    BrowserView::AddedToWidget().
-    """
+    """Remove legacy registration without assuming the marker is adjacent."""
     added_sig = "void BrowserView::AddedToWidget() {"
     added_start, added_end = find_function_bounds(source, added_sig, f"{rel}: AddedToWidget")
     added_body = source[added_start:added_end]
-
     marker = "  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER\n"
     legacy_block = '''  if (!portable_bookmark_bar_event_target_ && GetWidget() &&
       GetWidget()->GetNativeView()) {
@@ -282,21 +273,15 @@ def remove_legacy_event_target_registration(source: str, rel: str) -> str:
     portable_bookmark_bar_event_target_->AddPreTargetHandler(this);
   }
 '''
-
     marker_count = added_body.count(marker)
     legacy_count = added_body.count(legacy_block)
-
     if marker_count == 0 and legacy_count == 0:
-        # Already migrated (or the processor has already run successfully).
         return source
     if marker_count != 1 or legacy_count != 1:
         raise RuntimeError(
             f"{rel}: legacy EventTarget registration is incomplete or ambiguous "
             f"(marker={marker_count}, registration={legacy_count}); refusing partial migration"
         )
-
-    # Remove the marker and registration separately. Other lines between them,
-    # especially InitializePortableCompactUiPref(), are intentionally retained.
     added_body = added_body.replace(marker, "", 1)
     added_body = added_body.replace(legacy_block, "", 1)
     return source[:added_start] + added_body + source[added_end:]
@@ -368,7 +353,7 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
   // PORTABLE_BOOKMARK_BAR_AUTOHIDE_EVENT_MONITOR
   if (!event.IsMouseEvent() ||
       (event.type() != ui::EventType::kMouseMoved &&
-      event.type() != ui::EventType::kMouseEntered &&
+       event.type() != ui::EventType::kMouseEntered &&
        event.type() != ui::EventType::kMouseExited)) {
     return;
   }
@@ -417,9 +402,7 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
 '''
         source = source[:on_mouse_start] + on_event + source[on_mouse_start:]
 
-    # Remove the old handler registration; EventMonitor now observes the full window.
     source = remove_legacy_event_target_registration(source, rel)
-
     old_unregister = '''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER
   if (portable_bookmark_bar_event_target_) {
     portable_bookmark_bar_event_target_->RemovePreTargetHandler(this);
@@ -466,11 +449,7 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
     )
     compact_body = source[compact_start:compact_end]
     refresh_marker = "PORTABLE_COMPACT_TAB_CHILD_LAYOUT_REFRESH"
-    if refresh_marker not in compact_body:
-        anchor = "  InvalidateLayout();\n"
-        if compact_body.count(anchor) != 1:
-            raise RuntimeError(f"{rel}: compact callback invalidate anchor missing")
-        addition = '''  // PORTABLE_COMPACT_TAB_CHILD_LAYOUT_REFRESH
+    old_refresh = '''  // PORTABLE_COMPACT_TAB_CHILD_LAYOUT_REFRESH
   if (tab_strip_region_view_) {
     tab_strip_region_view_->PreferredSizeChanged();
     tab_strip_region_view_->InvalidateLayout();
@@ -480,7 +459,27 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
     }
   }
 '''
-        compact_body = compact_body.replace(anchor, anchor + addition, 1)
+    new_refresh = '''  // PORTABLE_COMPACT_TAB_CHILD_LAYOUT_REFRESH
+  // PreferredSizeChanged() is protected on View and cannot be called on child
+  // View instances from BrowserView. InvalidateLayout() is public and marks
+  // each child and all of its ancestors for a relayout.
+  if (tab_strip_region_view_) {
+    tab_strip_region_view_->InvalidateLayout();
+    if (TabStrip* portable_tab_strip = tabstrip()) {
+      portable_tab_strip->InvalidateLayout();
+    }
+  }
+'''
+    if old_refresh in compact_body:
+        compact_body = compact_body.replace(old_refresh, new_refresh, 1)
+        source = source[:compact_start] + compact_body + source[compact_end:]
+    elif new_refresh not in compact_body:
+        if refresh_marker in compact_body:
+            raise RuntimeError(f"{rel}: compact child-layout refresh block is present but unrecognized")
+        anchor = "  InvalidateLayout();\n"
+        if compact_body.count(anchor) != 1:
+            raise RuntimeError(f"{rel}: compact callback invalidate anchor missing")
+        compact_body = compact_body.replace(anchor, anchor + new_refresh, 1)
         source = source[:compact_start] + compact_body + source[compact_end:]
 
     required_runtime_markers = (
@@ -493,6 +492,8 @@ void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
     for required in required_runtime_markers:
         if required not in source:
             raise RuntimeError(f"{rel}: runtime auto-hide/compact patch is incomplete: {required}")
+    if "tab_strip_region_view_->PreferredSizeChanged()" in source or "portable_tab_strip->PreferredSizeChanged()" in source:
+        raise RuntimeError(f"{rel}: illegal protected PreferredSizeChanged() calls remain on child Views")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
