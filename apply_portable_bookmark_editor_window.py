@@ -1,10 +1,18 @@
 #!/usr/bin/env python3
-"""Move bookmark appearance controls into a dedicated native modal dialog."""
+"""Install the portable bookmark appearance editor in chrome://bookmarks.
+
+This processor runs after apply_portable_bookmark_appearance.py and
+apply_portable_ui_runtime_fixes.py. It deliberately reuses the existing
+Bookmarks WebUI and the existing per-bookmark MetaInfo keys.
+"""
 from __future__ import annotations
 
 import re
 import sys
 from pathlib import Path
+
+
+MARKER = "PORTABLE_BOOKMARK_APPEARANCE_TAB_EDITOR_V1"
 
 
 def read_source(root: Path, relative: str) -> tuple[Path, str]:
@@ -24,11 +32,11 @@ def replace_once(source: str, old: str, new: str, label: str) -> str:
         return source
     count = source.count(old)
     if count != 1:
-        raise RuntimeError(f"{label}: expected exactly one source anchor, found {count}")
+        raise RuntimeError(f"{label}: expected exactly one anchor, found {count}")
     return source.replace(old, new, 1)
 
 
-def find_function_bounds(source: str, signature: str, label: str) -> tuple[int, int]:
+def function_bounds(source: str, signature: str, label: str) -> tuple[int, int]:
     matches = [m.start() for m in re.finditer(re.escape(signature), source)]
     if len(matches) != 1:
         raise RuntimeError(f"{label}: expected one function signature, found {len(matches)}")
@@ -86,179 +94,293 @@ def ensure_include(source: str, include: str, anchor: str, label: str) -> str:
     return replace_once(source, anchor, anchor + include, label)
 
 
-def verify_dialog_delegate_passkey_api(root: Path) -> None:
-    rel = "ui/views/window/dialog_delegate.h"
-    _path, source = read_source(root, rel)
-    required = (
-        "using DdvPassKey = base::PassKey<DialogDelegateView>;",
-        "explicit DialogDelegateView(DdvPassKey)",
-        "static DdvPassKey CreatePassKey()",
-        "friend class ::BookmarkEditorView;",
+def add_message_handler(root: Path) -> None:
+    rel_h = "chrome/browser/ui/webui/bookmarks/bookmarks_message_handler.h"
+    path_h, header = read_source(root, rel_h)
+    declarations = (
+        "  void HandleGetPortableBookmarkAppearance(const base::Value::List& args);\n"
+        "  void HandleSetPortableBookmarkAppearance(const base::Value::List& args);\n"
     )
-    for item in required:
-        if item not in source:
-            raise RuntimeError(
-                f"{rel}: expected Chromium 141 DialogDelegateView friend/passkey API; "
-                f"missing {item!r}. Refusing an unsafe dialog-constructor rewrite."
-            )
+    if "HandleGetPortableBookmarkAppearance" not in header:
+        anchor = "  bool CanEditBookmarks();\n"
+        header = replace_once(header, anchor, declarations + anchor,
+                              f"{rel_h}: message handler declarations")
+    write_if_changed(path_h, path_h.read_text(encoding="utf-8"), header)
 
-
-def patch_header(root: Path) -> None:
-    rel = "chrome/browser/ui/views/bookmarks/bookmark_editor_view.h"
+    rel = "chrome/browser/ui/webui/bookmarks/bookmarks_message_handler.cc"
     path, source = read_source(root, rel)
-    marker = "PORTABLE_BOOKMARK_APPEARANCE_MODAL_DECLARATIONS"
-    if marker not in source:
-        if "#include <memory>" not in source:
-            include_matches = list(re.finditer(r"(?m)^#include [<\"].+$", source))
-            if not include_matches:
-                raise RuntimeError(f"{rel}: include block not found")
-            at = include_matches[-1].end()
-            source = source[:at] + "\n#include <memory>" + source[at:]
-        old_decl = "  void TogglePortableBookmarkAppearancePanel();\n"
-        new_decl = old_decl + '''  // PORTABLE_BOOKMARK_APPEARANCE_MODAL_DECLARATIONS
-  std::unique_ptr<views::View> BuildPortableBookmarkAppearancePanel();
-  void OnPortableBookmarkAppearanceDialogClosed();
+    main_include = '#include "chrome/browser/ui/webui/bookmarks/bookmarks_message_handler.h"\n'
+    source = ensure_include(
+        source, '#include <stdint.h>\n', '#include <algorithm>\n',
+        f"{rel}: stdint include")
+    for include in (
+        '#include "base/base64.h"\n',
+        '#include "base/files/file_path.h"\n',
+        '#include "base/files/file_util.h"\n',
+        '#include "base/strings/utf_string_conversions.h"\n',
+    ):
+        source = ensure_include(source, include, main_include,
+                                f"{rel}: {include.strip()}")
+    register_marker = "PORTABLE_BOOKMARK_APPEARANCE_WEBUI_MESSAGES"
+    if register_marker not in source:
+        anchor = '''  web_ui()->RegisterMessageCallback(
+      "onBatchUploadPromoDismissed",
+      base::BindRepeating(
+          &BookmarksMessageHandler::HandleOnBatchUploadPromoDismissed,
+          base::Unretained(this)));
 '''
-        source = replace_once(source, old_decl, new_decl, f"{rel}: methods")
-        member_anchor = "  raw_ptr<views::MdTextButton> portable_appearance_toggle_ = nullptr;\n"
-        member_new = member_anchor + "  bool portable_appearance_dialog_open_ = false;\n"
-        source = replace_once(source, member_anchor, member_new, f"{rel}: dialog state")
-    else:
-        for required in (
-            "BuildPortableBookmarkAppearancePanel();",
-            "OnPortableBookmarkAppearanceDialogClosed();",
-            "portable_appearance_dialog_open_ = false;",
-        ):
-            if required not in source:
-                raise RuntimeError(f"{rel}: incomplete modal declarations: {required}")
+        addition = anchor + '''  // PORTABLE_BOOKMARK_APPEARANCE_WEBUI_MESSAGES
+  web_ui()->RegisterMessageCallback(
+      "getPortableBookmarkAppearance",
+      base::BindRepeating(
+          &BookmarksMessageHandler::HandleGetPortableBookmarkAppearance,
+          base::Unretained(this)));
+  web_ui()->RegisterMessageCallback(
+      "setPortableBookmarkAppearance",
+      base::BindRepeating(
+          &BookmarksMessageHandler::HandleSetPortableBookmarkAppearance,
+          base::Unretained(this)));
+'''
+        source = replace_once(source, anchor, addition,
+                              f"{rel}: WebUI message registrations")
+
+    handler_marker = "PORTABLE_BOOKMARK_APPEARANCE_WEBUI_HANDLER_IMPL"
+    if handler_marker not in source:
+        implementation = r'''// PORTABLE_BOOKMARK_APPEARANCE_WEBUI_HANDLER_IMPL
+void BookmarksMessageHandler::HandleGetPortableBookmarkAppearance(
+    const base::Value::List& args) {
+  AllowJavascript();
+  if (args.empty()) {
+    return;
+  }
+  if (args.size() != 2 || !args[1].is_string()) {
+    ResolveJavascriptCallback(args[0], base::Value::Dict());
+    return;
+  }
+  const base::Value& callback_id = args[0];
+  int64_t node_id = 0;
+  if (!base::StringToInt64(args[1].GetString(), &node_id)) {
+    ResolveJavascriptCallback(callback_id, base::Value::Dict());
+    return;
+  }
+  Profile* profile = Profile::FromWebUI(web_ui());
+  bookmarks::BookmarkModel* model =
+      BookmarkModelFactory::GetForBrowserContext(profile);
+  if (!model || !model->loaded()) {
+    ResolveJavascriptCallback(callback_id, base::Value::Dict());
+    return;
+  }
+  const bookmarks::BookmarkNode* node =
+      bookmarks::GetBookmarkNodeByID(model, node_id);
+  if (!node || model->is_permanent_node(node)) {
+    ResolveJavascriptCallback(callback_id, base::Value::Dict());
+    return;
+  }
+
+  auto read_value = [node](const char* key) {
+    std::string value;
+    node->GetMetaInfo(key, &value);
+    return value;
+  };
+  base::Value::Dict result;
+  result.Set("id", base::NumberToString(node->id()));
+  result.Set("title", base::UTF16ToUTF8(node->GetTitle()));
+  result.Set("showIcon", read_value("portable.appearance.show_icon") != "0");
+  result.Set("showText", read_value("portable.appearance.show_text") != "0");
+  result.Set("bold", read_value("portable.appearance.bold") == "1");
+  result.Set("italic", read_value("portable.appearance.italic") == "1");
+  result.Set("shadow", read_value("portable.appearance.shadow") == "1");
+  result.Set("textColor", read_value("portable.appearance.text_color"));
+  result.Set("backgroundColor", read_value("portable.appearance.background_color"));
+  result.Set("fontSize", read_value("portable.appearance.font_size"));
+  result.Set("cornerRadius", read_value("portable.appearance.corner_radius"));
+  result.Set("borderColor", read_value("portable.appearance.border_color"));
+  result.Set("borderWidth", read_value("portable.appearance.border_width"));
+  result.Set("padding", read_value("portable.appearance.padding"));
+
+  const std::string icon_name = read_value("portable.appearance.icon_file");
+  const std::string expected_icon_name = base::NumberToString(node->id()) + ".png";
+  if (icon_name == expected_icon_name) {
+    const base::FilePath icon_path = profile->GetPath().DirName()
+        .AppendASCII("BookmarkIcons").AppendASCII(expected_icon_name);
+    const auto icon_size = base::GetFileSize(icon_path);
+    std::string png_data;
+    if (icon_size && *icon_size >= 24 && *icon_size <= 2 * 1024 * 1024 &&
+        base::ReadFileToString(icon_path, &png_data) && png_data.size() >= 24 &&
+        static_cast<unsigned char>(png_data[0]) == 0x89 &&
+        png_data.substr(1, 3) == "PNG" && png_data.substr(12, 4) == "IHDR") {
+      result.Set("iconData", base::Base64Encode(png_data));
+    }
+  }
+  ResolveJavascriptCallback(callback_id, std::move(result));
+}
+
+void BookmarksMessageHandler::HandleSetPortableBookmarkAppearance(
+    const base::Value::List& args) {
+  AllowJavascript();
+  if (args.empty()) {
+    return;
+  }
+  if (args.size() != 2 || !args[1].is_dict() || !CanEditBookmarks()) {
+    ResolveJavascriptCallback(args[0], base::Value(false));
+    return;
+  }
+  const base::Value& callback_id = args[0];
+  const base::Value::Dict& data = args[1].GetDict();
+  const std::string* id_text = data.FindString("id");
+  int64_t node_id = 0;
+  if (!id_text || !base::StringToInt64(*id_text, &node_id)) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+  Profile* profile = Profile::FromWebUI(web_ui());
+  bookmarks::BookmarkModel* model =
+      BookmarkModelFactory::GetForBrowserContext(profile);
+  if (!model || !model->loaded()) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+  const bookmarks::BookmarkNode* node =
+      bookmarks::GetBookmarkNodeByID(model, node_id);
+  if (!node || model->is_permanent_node(node)) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+
+  const bool show_icon = data.FindBool("showIcon").value_or(true);
+  const bool show_text = data.FindBool("showText").value_or(true);
+  if (!show_icon && !show_text) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+  auto get_string = [&data](const char* key) {
+    const std::string* value = data.FindString(key);
+    return value ? *value : std::string();
+  };
+  auto valid_color = [](std::string value) {
+    if (value.empty()) return true;
+    if (value.front() == '#') value.erase(value.begin());
+    uint32_t rgb = 0;
+    return value.size() == 6 && base::HexStringToUInt(value, &rgb);
+  };
+  auto valid_number = [&get_string](const char* key, int minimum, int maximum) {
+    const std::string value = get_string(key);
+    if (value.empty()) return true;
+    int parsed = 0;
+    return base::StringToInt(value, &parsed) &&
+           parsed >= minimum && parsed <= maximum;
+  };
+  if (!valid_color(get_string("textColor")) ||
+      !valid_color(get_string("backgroundColor")) ||
+      !valid_color(get_string("borderColor")) ||
+      !valid_number("fontSize", 8, 24) ||
+      !valid_number("cornerRadius", 0, 12) ||
+      !valid_number("borderWidth", 0, 4) ||
+      !valid_number("padding", 0, 12)) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+  int border_width = 0;
+  base::StringToInt(get_string("borderWidth"), &border_width);
+  if (border_width > 0 && get_string("borderColor").empty()) {
+    ResolveJavascriptCallback(callback_id, base::Value(false));
+    return;
+  }
+
+  bookmarks::BookmarkNode::MetaInfoMap updated;
+  if (const auto* existing = node->GetMetaInfoMap()) updated = *existing;
+  auto set_value = [&updated](const char* key, const std::string& value) {
+    if (value.empty()) updated.erase(key);
+    else updated[key] = value;
+  };
+  set_value("portable.appearance.show_icon", show_icon ? "1" : "0");
+  set_value("portable.appearance.show_text", show_text ? "1" : "0");
+  set_value("portable.appearance.bold", data.FindBool("bold").value_or(false) ? "1" : "0");
+  set_value("portable.appearance.italic", data.FindBool("italic").value_or(false) ? "1" : "0");
+  set_value("portable.appearance.shadow", data.FindBool("shadow").value_or(false) ? "1" : "0");
+  set_value("portable.appearance.text_color", get_string("textColor"));
+  set_value("portable.appearance.background_color", get_string("backgroundColor"));
+  set_value("portable.appearance.font_size", get_string("fontSize"));
+  set_value("portable.appearance.corner_radius", get_string("cornerRadius"));
+  set_value("portable.appearance.border_color", get_string("borderColor"));
+  set_value("portable.appearance.border_width", get_string("borderWidth"));
+  set_value("portable.appearance.padding", get_string("padding"));
+
+  const base::FilePath icon_directory =
+      profile->GetPath().DirName().AppendASCII("BookmarkIcons");
+  const base::FilePath icon_path =
+      icon_directory.AppendASCII(base::NumberToString(node->id()) + ".png");
+  const std::string* icon_data = data.FindString("iconData");
+  const bool remove_icon = data.FindBool("removeIcon").value_or(false);
+  std::string previous_icon;
+  node->GetMetaInfo("portable.appearance.icon_file", &previous_icon);
+  if (remove_icon) {
+    updated.erase("portable.appearance.icon_file");
+  } else if (icon_data && !icon_data->empty()) {
+    std::string png_data;
+    if (!base::Base64Decode(*icon_data, &png_data) || png_data.size() < 24 ||
+        png_data.size() > 2 * 1024 * 1024 ||
+        static_cast<unsigned char>(png_data[0]) != 0x89 ||
+        png_data.substr(1, 3) != "PNG" || png_data.substr(12, 4) != "IHDR") {
+      ResolveJavascriptCallback(callback_id, base::Value(false));
+      return;
+    }
+    auto read_dimension = [&png_data](size_t offset) {
+      return (static_cast<uint32_t>(static_cast<unsigned char>(png_data[offset])) << 24) |
+             (static_cast<uint32_t>(static_cast<unsigned char>(png_data[offset + 1])) << 16) |
+             (static_cast<uint32_t>(static_cast<unsigned char>(png_data[offset + 2])) << 8) |
+             static_cast<uint32_t>(static_cast<unsigned char>(png_data[offset + 3]));
+    };
+    const uint32_t width = read_dimension(16);
+    const uint32_t height = read_dimension(20);
+    if (!width || !height || width > 24 || height > 24 ||
+        !base::CreateDirectory(icon_directory) ||
+        !base::WriteFile(icon_path, png_data)) {
+      ResolveJavascriptCallback(callback_id, base::Value(false));
+      return;
+    }
+    set_value("portable.appearance.icon_file",
+              base::NumberToString(node->id()) + ".png");
+  }
+
+  model->SetNodeMetaInfoMap(node, updated);
+  if (remove_icon && previous_icon == base::NumberToString(node->id()) + ".png") {
+    base::DeleteFile(icon_path);
+  }
+  ResolveJavascriptCallback(callback_id, base::Value(true));
+}
+'''
+        # Insert before the first observer override near the end of the file.
+        anchor = "void BookmarksMessageHandler::OnRefreshTokensLoaded() {"
+        source = replace_once(source, anchor, implementation + "\n" + anchor,
+                              f"{rel}: handler implementation")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
-def dialog_class_code() -> str:
-    return r'''namespace {
-// PORTABLE_BOOKMARK_APPEARANCE_MODAL_DIALOG
-class PortableBookmarkAppearanceDialog final
-    : public views::DialogDelegateView {
- public:
-  PortableBookmarkAppearanceDialog(
-      views::DialogDelegateView::DdvPassKey pass_key,
-      std::unique_ptr<views::View> controls,
-      base::RepeatingCallback<bool()> save_callback,
-      base::OnceClosure close_callback)
-      : views::DialogDelegateView(std::move(pass_key)) {
-    SetTitle(u"Оформление закладки");
-    SetModalType(ui::mojom::ModalType::kWindow);
-    SetCanResize(true);
-    SetButtons(static_cast<int>(ui::mojom::DialogButton::kOk) |
-               static_cast<int>(ui::mojom::DialogButton::kCancel));
-    SetButtonLabel(ui::mojom::DialogButton::kOk, u"Сохранить");
-    SetButtonLabel(ui::mojom::DialogButton::kCancel, u"Отмена");
-    SetAcceptCallbackWithClose(std::move(save_callback));
-    SetCloseCallback(std::move(close_callback));
-    auto* layout = SetLayoutManager(std::make_unique<views::BoxLayout>(
-        views::BoxLayout::Orientation::kVertical, gfx::Insets(12), 0));
-    auto scroll_view = std::make_unique<views::ScrollView>();
-    scroll_view->ClipHeightTo(220, 430);
-    scroll_view->SetContents(std::move(controls));
-    layout->SetFlexForView(AddChildView(std::move(scroll_view)), 1);
-    SetPreferredSize(gfx::Size(580, 560));
-  }
-};
-}  // namespace
-'''
-
-
-def build_controls_method_from_old_init(old_method: str) -> str:
-    signature = "void BookmarkEditorView::InitPortableBookmarkAppearance()"
-    if not old_method.startswith(signature):
-        raise RuntimeError("Unexpected InitPortableBookmarkAppearance() signature")
-    # The current controls initializer is generated by apply_portable_bookmark_appearance.py.
-    button_block = '''  portable_appearance_toggle_ = AddChildView(
-      std::make_unique<views::MdTextButton>(
-          base::BindRepeating(
-              &BookmarkEditorView::TogglePortableBookmarkAppearancePanel,
-              base::Unretained(this)),
-          u"Оформление закладки"));
-'''
-    if old_method.count(button_block) != 1:
-        raise RuntimeError("InitPortableBookmarkAppearance(): expected one inline appearance button block")
-    method = old_method.replace(button_block, "", 1)
-    panel_block = '''  portable_appearance_panel_ =
-      AddChildView(std::make_unique<views::View>());
-'''
-    replacement_panel = '''  auto panel = std::make_unique<views::View>();
-  portable_appearance_panel_ = panel.get();
-'''
-    if method.count(panel_block) != 1:
-        raise RuntimeError("InitPortableBookmarkAppearance(): panel creation anchor not found")
-    method = method.replace(panel_block, replacement_panel, 1)
-    styling_start = method.find("  const bool has_styling =")
-    if styling_start < 0:
-        raise RuntimeError("InitPortableBookmarkAppearance(): has_styling block not found")
-    closing = "  portable_appearance_panel_->SetVisible(has_styling);"
-    styling_end = method.find(closing, styling_start)
-    if styling_end < 0:
-        raise RuntimeError("InitPortableBookmarkAppearance(): visibility assignment not found")
-    styling_end += len(closing)
-    method = method[:styling_start] + "  return panel;" + method[styling_end:]
-    method = method.replace(signature, "std::unique_ptr<views::View> BookmarkEditorView::BuildPortableBookmarkAppearancePanel()", 1)
-    guard_old = '''  if (details_.type != BookmarkEditor::EditDetails::EXISTING_NODE ||
-      !details_.existing_node) {
-    return;
-  }
-'''
-    guard_new = '''  if (details_.type != BookmarkEditor::EditDetails::EXISTING_NODE ||
-      !details_.existing_node) {
-    return nullptr;
-  }
-'''
-    if method.count(guard_old) != 1:
-        raise RuntimeError("Build controls: existing-node guard not found")
-    method = method.replace(guard_old, guard_new, 1)
-    method = method.replace(
-        "// PORTABLE_BOOKMARK_APPEARANCE_EDITOR_METHODS",
-        "// PORTABLE_BOOKMARK_APPEARANCE_BUILD_CONTROLS",
-        1,
-    )
-    if "return panel;" not in method or "AddChildView(std::make_unique<views::MdTextButton>" in method:
-        raise RuntimeError("Build controls transformation did not complete safely")
-    return method
-
-
-def patch_source(root: Path) -> None:
+def patch_bookmark_editor(root: Path) -> None:
     rel = "chrome/browser/ui/views/bookmarks/bookmark_editor_view.cc"
     path, source = read_source(root, rel)
-    include_anchor = '#include "base/functional/bind.h"\n'
-    for include in (
-        '#include "base/functional/callback.h"\n',
-        '#include "ui/gfx/geometry/size.h"\n',
-        '#include "ui/base/mojom/dialog_button.mojom.h"\n',
-        '#include "ui/base/mojom/ui_base_types.mojom-shared.h"\n',
-        '#include "ui/views/controls/scroll_view.h"\n',
-        '#include "ui/views/window/dialog_delegate.h"\n',
-        '#include "ui/views/layout/box_layout.h"\n',
-        '#include "ui/views/widget/widget.h"\n',
-    ):
-        source = ensure_include(source, include, include_anchor,
-                                f"{rel}: {include.strip()}")
-    class_marker = "PORTABLE_BOOKMARK_APPEARANCE_MODAL_DIALOG"
-    if class_marker not in source:
-        using_anchor = "using bookmarks::BookmarkNode;\n"
-        source = replace_once(source, using_anchor,
-                              using_anchor + "\n" + dialog_class_code() + "\n",
-                              f"{rel}: dialog class")
-    build_marker = "PORTABLE_BOOKMARK_APPEARANCE_BUILD_CONTROLS"
+    anchor = '#include "base/functional/bind.h"\n'
+    includes = (
+        '#include "base/strings/string_number_conversions.h"\n',
+        '#include "chrome/browser/ui/browser.h"\n',
+        '#include "chrome/browser/ui/browser_finder.h"\n',
+        '#include "chrome/browser/ui/browser_navigator.h"\n',
+        '#include "chrome/browser/ui/browser_navigator_params.h"\n',
+        '#include "ui/base/page_transition_types.h"\n',
+        '#include "ui/base/window_open_disposition.h"\n',
+        '#include "url/gurl.h"\n',
+    )
+    for include in includes:
+        source = ensure_include(source, include, anchor, f"{rel}: {include.strip()}")
+
     init_sig = "void BookmarkEditorView::InitPortableBookmarkAppearance() {"
     toggle_sig = "void BookmarkEditorView::TogglePortableBookmarkAppearancePanel() {"
-    init_start, init_end = find_function_bounds(source, init_sig,
-                                                 f"{rel}: InitPortableBookmarkAppearance")
-    old_init = source[init_start:init_end]
-    if build_marker not in source:
-        if "std::unique_ptr<views::View> BookmarkEditorView::BuildPortableBookmarkAppearancePanel()" in source:
-            raise RuntimeError(f"{rel}: modal controls method exists without its idempotency marker")
-        build_method = build_controls_method_from_old_init(old_init)
-        build_method = "// PORTABLE_BOOKMARK_APPEARANCE_BUILD_CONTROLS\n" + build_method
-        init_method = r'''// PORTABLE_BOOKMARK_APPEARANCE_BUTTON_ONLY
+    init_marker = "PORTABLE_BOOKMARK_APPEARANCE_TAB_BUTTON_ONLY"
+    toggle_marker = "PORTABLE_BOOKMARK_APPEARANCE_OPEN_TAB"
+    if init_marker not in source:
+        start, end = function_bounds(source, init_sig, f"{rel}: InitPortableBookmarkAppearance")
+        replacement = r'''// PORTABLE_BOOKMARK_APPEARANCE_TAB_BUTTON_ONLY
 void BookmarkEditorView::InitPortableBookmarkAppearance() {
   if (details_.type != BookmarkEditor::EditDetails::EXISTING_NODE ||
       !details_.existing_node) {
@@ -270,79 +392,585 @@ void BookmarkEditorView::InitPortableBookmarkAppearance() {
               &BookmarkEditorView::TogglePortableBookmarkAppearancePanel,
               base::Unretained(this)),
           u"Оформление…"));
-}
-'''
-        source = source[:init_start] + init_method + "\n" + build_method + source[init_end:]
-    elif "std::unique_ptr<views::View> BookmarkEditorView::BuildPortableBookmarkAppearancePanel()" not in source:
-        raise RuntimeError(f"{rel}: modal controls marker exists without its method")
-    if "PORTABLE_BOOKMARK_APPEARANCE_MODAL_TOGGLE" not in source:
-        toggle_start, toggle_end = find_function_bounds(
-            source, toggle_sig, f"{rel}: TogglePortableBookmarkAppearancePanel")
-        new_toggle = r'''// PORTABLE_BOOKMARK_APPEARANCE_MODAL_TOGGLE
+}'''
+        source = source[:start] + replacement + source[end:]
+    if toggle_marker not in source:
+        start, end = function_bounds(source, toggle_sig, f"{rel}: TogglePortableBookmarkAppearancePanel")
+        replacement = r'''// PORTABLE_BOOKMARK_APPEARANCE_OPEN_TAB
 void BookmarkEditorView::TogglePortableBookmarkAppearancePanel() {
-  if (portable_appearance_dialog_open_ || !details_.existing_node || !GetWidget()) {
+  if (!details_.existing_node || !GetWidget()) {
     return;
   }
-  std::unique_ptr<views::View> controls =
-      BuildPortableBookmarkAppearancePanel();
-  if (!controls) {
+  // The dialog has its own native window. Find the owning browser by profile
+  // instead of trying to match the dialog window itself.
+  Browser* browser = chrome::FindLastActiveWithProfile(profile_);
+  if (!browser) {
+    const std::vector<Browser*> browsers =
+        chrome::FindAllTabbedBrowsersWithProfile(profile_);
+    if (!browsers.empty()) {
+      browser = browsers.front();
+    }
+  }
+  if (!browser) {
     return;
   }
-  portable_appearance_dialog_open_ = true;
-  // BookmarkEditorView is an existing DialogDelegateView friend in Chromium 141.
-  // Create the private passkey here, in the authorized friend member function,
-  // then pass it to the separate dialog subclass.
-  auto* dialog = new PortableBookmarkAppearanceDialog(
-      views::DialogDelegateView::CreatePassKey(),
-      std::move(controls),
-      base::BindRepeating(
-          &BookmarkEditorView::SavePortableBookmarkAppearance,
-          base::Unretained(this)),
-      base::BindOnce(
-          &BookmarkEditorView::OnPortableBookmarkAppearanceDialogClosed,
-          base::Unretained(this)));
-  views::Widget* widget = views::DialogDelegate::CreateDialogWidget(
-      dialog, GetWidget()->GetNativeWindow(), GetWidget()->GetNativeView());
-  widget->Show();
-  widget->Activate();
+  const int64_t bookmark_id = details_.existing_node->id();
+  const GURL editor_url(
+      "chrome://bookmarks/?portable-appearance=" +
+      base::NumberToString(bookmark_id));
+  NavigateParams params(browser, editor_url, ui::PAGE_TRANSITION_LINK);
+  params.disposition = WindowOpenDisposition::NEW_FOREGROUND_TAB;
+
+  // Copy every value needed above the close boundary. Closing this dialog may
+  // destroy BookmarkEditorView synchronously, so do not access `this` after it.
+  views::Widget* editor_widget = GetWidget();
+  editor_widget->Close();
+  Navigate(&params);
+}'''
+        source = source[:start] + replacement + source[end:]
+
+    for required in (init_marker, toggle_marker, "NEW_FOREGROUND_TAB",
+                     "chrome://bookmarks/?portable-appearance="):
+        if required not in source:
+            raise RuntimeError(f"{rel}: tab editor integration incomplete: {required}")
+    if "PORTABLE_BOOKMARK_APPEARANCE_MODAL_DIALOG" in source or "CreateDialogWidget(" in source:
+        raise RuntimeError(f"{rel}: old modal editor code remains")
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+
+def patch_bookmarks_webui(root: Path) -> None:
+    rel = "chrome/browser/resources/bookmarks/app.ts"
+    path, source = read_source(root, rel)
+    if "sendWithPromise" not in source:
+        anchor = "import {assert} from 'chrome://resources/js/assert.js';\n"
+        source = replace_once(source, anchor,
+                              anchor + "import {sendWithPromise} from 'chrome://resources/js/cr.js';\n",
+                              f"{rel}: sendWithPromise import")
+    connected_marker = "PORTABLE_BOOKMARK_APPEARANCE_TAB_INIT_CALL"
+    if connected_marker not in source:
+        anchor = "    this.dndManager_ = new DndManager();\n    this.dndManager_.init();\n"
+        addition = anchor + "    // PORTABLE_BOOKMARK_APPEARANCE_TAB_INIT_CALL\n    void this.initializePortableAppearanceEditor_();\n"
+        source = replace_once(source, anchor, addition, f"{rel}: editor init call")
+
+    method_marker = "PORTABLE_BOOKMARK_APPEARANCE_TAB_EDITOR_METHOD"
+    if method_marker not in source:
+        method = r'''  // PORTABLE_BOOKMARK_APPEARANCE_TAB_EDITOR_METHOD
+  private async initializePortableAppearanceEditor_(): Promise<void> {
+    const bookmarkId = new URLSearchParams(location.search).get('portable-appearance');
+    if (!bookmarkId) {
+      return;
+    }
+    if (!document.body) {
+      return;
+    }
+    try {
+      const data = await sendWithPromise<PortableBookmarkAppearanceData>(
+          'getPortableBookmarkAppearance', bookmarkId);
+      if (!data || !data.id) {
+        throw new Error('Закладка не найдена или недоступна для изменения');
+      }
+      const page = document.createElement('div');
+      page.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;flex-direction:column;background:var(--cr-card-background-color,#fff);color:var(--cr-primary-text-color,#202124);font:13px Arial,sans-serif;';
+
+      const header = document.createElement('header');
+      header.style.cssText = 'flex:none;padding:22px 28px 14px;border-bottom:1px solid var(--cr-separator-color,#dadce0);';
+      const heading = document.createElement('div');
+      heading.textContent = 'Оформление закладки';
+      heading.style.cssText = 'font-size:20px;font-weight:600;margin-bottom:5px;';
+      const subtitle = document.createElement('div');
+      subtitle.textContent = data.title || 'Без названия';
+      subtitle.style.cssText = 'font-size:13px;color:var(--cr-secondary-text-color,#5f6368);overflow-wrap:anywhere;';
+      header.append(heading, subtitle);
+
+      const content = document.createElement('main');
+      content.style.cssText = 'flex:1;min-height:0;overflow:auto;padding:20px 28px 28px;display:grid;grid-template-columns:minmax(260px,620px);align-content:start;gap:14px;';
+      const fieldStyle = 'box-sizing:border-box;width:100%;min-height:32px;padding:6px 9px;border:1px solid var(--cr-separator-color,#c7c7c7);border-radius:6px;background:var(--cr-input-background-color,#fff);color:inherit;font:inherit;';
+      const makeTextInput = (value: string, placeholder = ''): HTMLInputElement => {
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = value || '';
+        input.placeholder = placeholder;
+        input.style.cssText = fieldStyle;
+        return input;
+      };
+      const addRow = (labelText: string, control: HTMLElement): HTMLDivElement => {
+        const row = document.createElement('label');
+        row.style.cssText = 'display:grid;grid-template-columns:minmax(130px,190px) minmax(0,1fr);align-items:center;gap:14px;';
+        const label = document.createElement('span');
+        label.textContent = labelText;
+        row.append(label, control);
+        content.append(row);
+        return row;
+      };
+      const makeCheckbox = (labelText: string, checked: boolean): HTMLInputElement => {
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.checked = checked;
+        const row = document.createElement('label');
+        row.style.cssText = 'display:flex;align-items:center;gap:9px;min-height:28px;';
+        row.append(input, document.createTextNode(labelText));
+        content.append(row);
+        return input;
+      };
+
+      const showIcon = makeCheckbox('Показывать иконку', data.showIcon);
+      const showText = makeCheckbox('Показывать текст', data.showText);
+      const bold = makeCheckbox('Полужирный текст', data.bold);
+      const italic = makeCheckbox('Курсив', data.italic);
+      const shadow = makeCheckbox('Тень текста', data.shadow);
+      const textColor = makeTextInput(data.textColor, '#RRGGBB');
+      const backgroundColor = makeTextInput(data.backgroundColor, '#RRGGBB');
+      const fontSize = makeTextInput(data.fontSize, '8–24');
+      const cornerRadius = makeTextInput(data.cornerRadius, '0–12');
+      const borderColor = makeTextInput(data.borderColor, '#RRGGBB');
+      const borderWidth = makeTextInput(data.borderWidth, '0–4');
+      const padding = makeTextInput(data.padding, '0–12');
+      addRow('Цвет текста', textColor);
+      addRow('Цвет фона при наведении', backgroundColor);
+      addRow('Размер шрифта', fontSize);
+      addRow('Скругление рамки', cornerRadius);
+      addRow('Цвет рамки', borderColor);
+      addRow('Толщина рамки', borderWidth);
+      addRow('Внутренний отступ', padding);
+
+      const status = document.createElement('div');
+      status.setAttribute('role', 'status');
+      status.style.cssText = 'min-height:18px;color:var(--cr-google-red-600,#d93025);';
+      content.append(status);
+
+      const iconRow = document.createElement('div');
+      iconRow.style.cssText = 'display:grid;grid-template-columns:minmax(130px,190px) minmax(0,1fr);align-items:center;gap:14px;';
+      const iconLabel = document.createElement('span');
+      iconLabel.textContent = 'Иконка PNG';
+      const iconControls = document.createElement('div');
+      iconControls.style.cssText = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;';
+      const preview = document.createElement('img');
+      preview.alt = 'Предпросмотр иконки';
+      preview.style.cssText = 'width:24px;height:24px;object-fit:contain;image-rendering:auto;';
+      let iconData = data.iconData || '';
+      let removeIcon = false;
+      if (iconData) preview.src = `data:image/png;base64,${iconData}`;
+      const fileInput = document.createElement('input');
+      fileInput.type = 'file';
+      fileInput.accept = 'image/png,.png';
+      fileInput.style.display = 'none';
+      const chooseButton = document.createElement('button');
+      chooseButton.type = 'button';
+      chooseButton.textContent = 'Выбрать PNG…';
+      chooseButton.style.cssText = 'min-height:32px;padding:0 12px;border:1px solid var(--cr-separator-color,#c7c7c7);border-radius:6px;background:transparent;color:inherit;cursor:pointer;';
+      chooseButton.addEventListener('click', () => fileInput.click());
+      const removeButton = document.createElement('button');
+      removeButton.type = 'button';
+      removeButton.textContent = 'Убрать';
+      removeButton.style.cssText = chooseButton.style.cssText;
+      removeButton.addEventListener('click', () => {
+        iconData = '';
+        removeIcon = true;
+        preview.removeAttribute('src');
+        fileInput.value = '';
+      });
+      fileInput.addEventListener('change', async () => {
+        const file = fileInput.files?.[0];
+        if (!file) return;
+        try {
+          if (file.size < 24 || file.size > 2 * 1024 * 1024 ||
+              !file.name.toLowerCase().endsWith('.png')) {
+            throw new Error('Нужен PNG-файл размером до 2 МБ');
+          }
+          const bytes = new Uint8Array(await file.arrayBuffer());
+          const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+          if (signature.some((value, index) => bytes[index] !== value) ||
+              String.fromCharCode(...bytes.slice(12, 16)) !== 'IHDR') {
+            throw new Error('Файл не является корректным PNG');
+          }
+          const read32 = (offset: number) =>
+              (bytes[offset]! * 0x1000000) + (bytes[offset + 1]! << 16) +
+              (bytes[offset + 2]! << 8) + bytes[offset + 3]!;
+          const width = read32(16);
+          const height = read32(20);
+          if (width < 1 || height < 1 || width > 24 || height > 24) {
+            throw new Error('Размер изображения должен быть не больше 24×24');
+          }
+          const dataUrl = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result || ''));
+            reader.onerror = () => reject(new Error('Не удалось прочитать файл'));
+            reader.readAsDataURL(file);
+          });
+          iconData = dataUrl.substring(dataUrl.indexOf(',') + 1);
+          removeIcon = false;
+          preview.src = dataUrl;
+          status.textContent = '';
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : String(error);
+        }
+      });
+      iconControls.append(preview, chooseButton, removeButton, fileInput);
+      iconRow.append(iconLabel, iconControls);
+      content.append(iconRow);
+
+      const footer = document.createElement('footer');
+      footer.style.cssText = 'flex:none;display:flex;justify-content:flex-end;gap:10px;padding:14px 28px;border-top:1px solid var(--cr-separator-color,#dadce0);background:var(--cr-card-background-color,#fff);';
+      const makeAction = (text: string, primary: boolean): HTMLButtonElement => {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = text;
+        button.style.cssText = primary
+            ? 'min-height:36px;padding:0 20px;border:1px solid var(--cr-focus-outline-color,#1a73e8);border-radius:18px;background:var(--cr-button-background-color,#1a73e8);color:white;font:500 13px Arial,sans-serif;cursor:pointer;'
+            : 'min-height:36px;padding:0 20px;border:1px solid var(--cr-separator-color,#c7c7c7);border-radius:18px;background:transparent;color:inherit;font:500 13px Arial,sans-serif;cursor:pointer;';
+        return button;
+      };
+      const cancel = makeAction('Отмена', false);
+      const save = makeAction('Сохранить', true);
+      cancel.addEventListener('click', () => window.location.assign('chrome://bookmarks/'));
+      save.addEventListener('click', async () => {
+        if (!showIcon.checked && !showText.checked) {
+          status.textContent = 'Оставьте включённым отображение иконки или текста';
+          return;
+        }
+        save.disabled = true;
+        status.textContent = 'Сохранение…';
+        try {
+          const saved = await sendWithPromise<boolean>(
+              'setPortableBookmarkAppearance', {
+                id: data.id,
+                showIcon: showIcon.checked,
+                showText: showText.checked,
+                bold: bold.checked,
+                italic: italic.checked,
+                shadow: shadow.checked,
+                textColor: textColor.value.trim(),
+                backgroundColor: backgroundColor.value.trim(),
+                fontSize: fontSize.value.trim(),
+                cornerRadius: cornerRadius.value.trim(),
+                borderColor: borderColor.value.trim(),
+                borderWidth: borderWidth.value.trim(),
+                padding: padding.value.trim(),
+                iconData,
+                removeIcon,
+              });
+          if (!saved) throw new Error('Не удалось сохранить оформление. Проверьте значения полей.');
+          window.location.assign('chrome://bookmarks/');
+        } catch (error) {
+          status.textContent = error instanceof Error ? error.message : String(error);
+          save.disabled = false;
+        }
+      });
+      footer.append(cancel, save);
+      page.append(header, content, footer);
+      document.body.append(page);
+    } catch (error) {
+      const message = document.createElement('div');
+      message.style.cssText = 'position:fixed;inset:0;z-index:10000;padding:32px;background:var(--cr-card-background-color,#fff);color:var(--cr-primary-text-color,#202124);font:14px Arial,sans-serif;';
+      message.textContent = error instanceof Error ? error.message : String(error);
+      document.body.append(message);
+    }
+  }
+
+'''
+        # Insert type and method before the test-only accessor, remaining within the element class.
+        interface = r'''interface PortableBookmarkAppearanceData {
+  id: string;
+  title: string;
+  showIcon: boolean;
+  showText: boolean;
+  bold: boolean;
+  italic: boolean;
+  shadow: boolean;
+  textColor: string;
+  backgroundColor: string;
+  fontSize: string;
+  cornerRadius: string;
+  borderColor: string;
+  borderWidth: string;
+  padding: string;
+  iconData?: string;
 }
-void BookmarkEditorView::OnPortableBookmarkAppearanceDialogClosed() {
-  portable_appearance_dialog_open_ = false;
-  portable_appearance_panel_ = nullptr;
-  portable_show_icon_ = nullptr;
-  portable_show_text_ = nullptr;
-  portable_bold_ = nullptr;
-  portable_italic_ = nullptr;
-  portable_shadow_ = nullptr;
-  portable_text_color_ = nullptr;
-  portable_background_color_ = nullptr;
-  portable_font_size_ = nullptr;
-  portable_corner_radius_ = nullptr;
-  portable_border_color_ = nullptr;
-  portable_border_width_ = nullptr;
-  portable_padding_ = nullptr;
-  portable_icon_path_ = nullptr;
+
+'''
+        if "interface PortableBookmarkAppearanceData" not in source:
+            source = replace_once(source, "export const HIDE_FOCUS_RING_ATTRIBUTE = 'hide-focus-ring';\n",
+                                  interface + "export const HIDE_FOCUS_RING_ATTRIBUTE = 'hide-focus-ring';\n",
+                                  f"{rel}: editor data interface")
+        source = replace_once(source, "  getDndManagerForTesting(): DndManager|null {\n",
+                              method + "  getDndManagerForTesting(): DndManager|null {\n",
+                              f"{rel}: editor method insertion")
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+
+def patch_background_and_autohide(root: Path) -> None:
+    rel = "chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc"
+    path, source = read_source(root, rel)
+    anchor = '#include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"\n'
+    for include in (
+        '#include "ui/views/animation/ink_drop.h"\n',
+        '#include "ui/views/animation/ink_drop_host.h"\n',
+    ):
+        source = ensure_include(source, include, anchor, f"{rel}: {include.strip()}")
+    marker = "PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR"
+    if marker not in source:
+        pattern = re.compile(
+            r'const int radius = read_appearance_int\(\s*'
+            r'"portable\.appearance\.corner_radius",\s*3,\s*0,\s*12\);\s*'
+            r'button->SetBackground\(views::CreateRoundedRectBackground\(custom_background, radius\)\);'
+        )
+        replacement = (
+            "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
+            "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
+            "      ink_drop->SetBaseColor(custom_background);\n"
+            "    }"
+        )
+        source, count = pattern.subn(replacement, source, count=1)
+        if count != 1:
+            raise RuntimeError(f"{rel}: could not replace rectangular background with hover-pill color")
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+    rel = "chrome/browser/ui/views/frame/browser_view.cc"
+    path, source = read_source(root, rel)
+    source = ensure_include(
+        source,
+        '#include "components/bookmarks/common/bookmark_pref_names.h"\n',
+        '#include "chrome/browser/profiles/profile.h"\n',
+        f"{rel}: bookmark-bar preference include")
+    # The reveal observer must also see events crossing Chromium's child/native
+    # targets. The application monitor is the same pattern used by Views' own
+    # MouseWatcher; the state guard is intentionally retained so a user-disabled
+    # bookmark bar can never be revealed by this feature.
+    old_monitor = "views::EventMonitor::CreateWindowMonitor("
+    new_monitor = "views::EventMonitor::CreateApplicationMonitor("
+    if old_monitor in source:
+        if source.count(old_monitor) != 1:
+            raise RuntimeError(f"{rel}: ambiguous bookmark-bar EventMonitor factory")
+        source = source.replace(old_monitor, new_monitor, 1)
+    elif new_monitor not in source:
+        raise RuntimeError(f"{rel}: bookmark-bar EventMonitor factory not found")
+    hidden_state_guard = '''      bookmark_bar_state() != BookmarkBar::SHOW) {'''
+    preference_guard = '''      !browser_->GetProfile()->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kShowBookmarkBar)) {'''
+    if hidden_state_guard in source:
+        source = source.replace(hidden_state_guard, preference_guard, 1)
+    elif preference_guard not in source:
+        raise RuntimeError(
+            f"{rel}: auto-hide visibility guard is neither the known old state guard "
+            "nor the new kShowBookmarkBar preference guard"
+        )
+    if "bookmark_bar_state() != BookmarkBar::SHOW" in source:
+        raise RuntimeError(f"{rel}: obsolete hidden-state guard remains in auto-hide event handler")
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+
+def patch_menu_item_view(root: Path) -> None:
+    rel_h = "ui/views/controls/menu/menu_item_view.h"
+    path_h, header = read_source(root, rel_h)
+    marker = "PORTABLE_MENU_ITEM_BOOKMARK_APPEARANCE_DECLS"
+    if marker not in header:
+        anchor = "  void SetIcon(const ui::ImageModel& icon);\n"
+        addition = anchor + '''  // PORTABLE_MENU_ITEM_BOOKMARK_APPEARANCE_DECLS
+  void SetPortableBookmarkLabelColor(SkColor color);
+  void SetPortableBookmarkFont(int requested_size, bool bold, bool italic);
+'''
+        header = replace_once(header, anchor, addition, f"{rel_h}: public appearance setters")
+        # Insert state next to the standard title fields in the private data section.
+        private_anchor = "  std::u16string title_;\n"
+        members = private_anchor + '''  // PORTABLE_MENU_ITEM_BOOKMARK_APPEARANCE_STATE
+  std::optional<SkColor> portable_bookmark_label_color_;
+  int portable_bookmark_font_size_ = 0;
+  bool portable_bookmark_bold_ = false;
+  bool portable_bookmark_italic_ = false;
+'''
+        header = replace_once(header, private_anchor, members,
+                              f"{rel_h}: appearance state members")
+    write_if_changed(path_h, path_h.read_text(encoding="utf-8"), header)
+
+    rel = "ui/views/controls/menu/menu_item_view.cc"
+    path, source = read_source(root, rel)
+    if '#include "ui/gfx/font.h"\n' not in source:
+        anchor = '#include "ui/gfx/color_utils.h"\n'
+        source = replace_once(source, anchor, anchor + '#include "ui/gfx/font.h"\n',
+                              f"{rel}: font include")
+    if "PORTABLE_MENU_ITEM_BOOKMARK_APPEARANCE_IMPL" not in source:
+        methods = r'''// PORTABLE_MENU_ITEM_BOOKMARK_APPEARANCE_IMPL
+void MenuItemView::SetPortableBookmarkLabelColor(SkColor color) {
+  portable_bookmark_label_color_ = color;
+  SchedulePaint();
+}
+void MenuItemView::SetPortableBookmarkFont(int requested_size,
+                                           bool bold,
+                                           bool italic) {
+  portable_bookmark_font_size_ = requested_size;
+  portable_bookmark_bold_ = bold;
+  portable_bookmark_italic_ = italic;
+  invalidate_dimensions();
+  InvalidateLayout();
+  SchedulePaint();
 }
 '''
-        source = source[:toggle_start] + new_toggle + source[toggle_end:]
-    required = (
-        "BuildPortableBookmarkAppearancePanel()",
-        "PORTABLE_BOOKMARK_APPEARANCE_MODAL_DIALOG",
-        "PORTABLE_BOOKMARK_APPEARANCE_BUTTON_ONLY",
-        "PORTABLE_BOOKMARK_APPEARANCE_MODAL_TOGGLE",
-        "CreateDialogWidget(",
-        "SetAcceptCallbackWithClose(",
-        "SetCloseCallback(",
-        "ClipHeightTo(220, 430)",
-        "views::DialogDelegateView::DdvPassKey pass_key",
-        ": views::DialogDelegateView(std::move(pass_key))",
-        "views::DialogDelegateView::CreatePassKey(),",
-    )
-    for item in required:
-        if item not in source:
-            raise RuntimeError(f"{rel}: modal editor transformation incomplete: {item}")
-    if "portable_appearance_panel_ =\n      AddChildView(std::make_unique<views::View>());" in source:
-        raise RuntimeError(f"{rel}: appearance controls are still attached to the main editor")
+        anchor = "void MenuItemView::UpdateTooltipText(std::optional<std::u16string> new_text) {"
+        source = replace_once(source, anchor, methods + "\n" + anchor,
+                              f"{rel}: appearance setter implementations")
+
+    font_sig = "const gfx::FontList MenuItemView::GetFontList() const {"
+    font_start, font_end = function_bounds(source, font_sig, f"{rel}: GetFontList")
+    font_method = r'''const gfx::FontList MenuItemView::GetFontList() const {
+  const gfx::FontList font_list = [this]() {
+    if (const MenuDelegate* delegate = GetDelegate()) {
+      if (const gfx::FontList* delegated_font =
+              delegate->GetLabelFontList(GetCommand())) {
+        return *delegated_font;
+      }
+    }
+    const MenuController* menu_controller = GetMenuController();
+    if (menu_controller && menu_controller->use_ash_system_ui_layout()) {
+      return TypographyProvider::Get().GetFont(style::CONTEXT_TOUCH_MENU,
+                                               style::STYLE_PRIMARY);
+    }
+    return menu_controller && menu_controller->IsContextMenu()
+               ? MenuConfig::instance().context_menu_font_list
+               : MenuConfig::instance().font_list;
+  }();
+  if (portable_bookmark_font_size_ > 0 || portable_bookmark_bold_ ||
+      portable_bookmark_italic_) {
+    const int size = portable_bookmark_font_size_ >= 8 &&
+                             portable_bookmark_font_size_ <= 24
+                         ? portable_bookmark_font_size_
+                         : font_list.GetFontSize();
+    const int style = portable_bookmark_italic_ ? gfx::Font::ITALIC
+                                                : gfx::Font::NORMAL;
+    const gfx::Font::Weight weight =
+        portable_bookmark_bold_ ? gfx::Font::Weight::BOLD
+                                : font_list.GetFontWeight();
+    return font_list.Derive(size - font_list.GetFontSize(), style, weight);
+  }
+  return font_list;
+}'''
+    source = source[:font_start] + font_method + source[font_end:]
+
+    color_sig = "const std::optional<SkColor> MenuItemView::GetMenuLabelColor() const {"
+    color_start, color_end = function_bounds(source, color_sig, f"{rel}: GetMenuLabelColor")
+    color_method = r'''const std::optional<SkColor> MenuItemView::GetMenuLabelColor() const {
+  if (portable_bookmark_label_color_) {
+    return portable_bookmark_label_color_;
+  }
+  if (const MenuDelegate* delegate = GetDelegate()) {
+    if (const auto& label_color = delegate->GetLabelColor(GetCommand())) {
+      return label_color;
+    }
+  }
+  return std::nullopt;
+}'''
+    source = source[:color_start] + color_method + source[color_end:]
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+
+def patch_bookmark_folder_menu(root: Path) -> None:
+    rel = "chrome/browser/ui/views/bookmarks/bookmark_menu_delegate.cc"
+    path, source = read_source(root, rel)
+    main_include = '#include "chrome/browser/ui/views/bookmarks/bookmark_menu_delegate.h"\n'
+    for include in (
+        '#include <stdint.h>\n',
+        '#include <string>\n',
+        '#include "base/containers/span.h"\n',
+        '#include "base/files/file_path.h"\n',
+        '#include "base/files/file_util.h"\n',
+        '#include "base/strings/string_number_conversions.h"\n',
+        '#include "ui/gfx/image/image.h"\n',
+        '#include "ui/gfx/vector_icon_types.h"\n',
+        '#include "third_party/skia/include/core/SkColor.h"\n',
+    ):
+        source = ensure_include(source, include, main_include,
+                                f"{rel}: {include.strip()}")
+    marker = "PORTABLE_BOOKMARK_APPEARANCE_FOLDER_MENU_STYLE"
+    if marker not in source:
+        anchor = '''  child_menu_item->GetViewAccessibility().SetDescription(
+      url_formatter::FormatUrl(
+          node->url(), url_formatter::kFormatUrlOmitDefaults,
+          base::UnescapeRule::SPACES, nullptr, nullptr, nullptr));
+'''
+        style_code = r'''  // PORTABLE_BOOKMARK_APPEARANCE_FOLDER_MENU_STYLE
+  auto read_meta = [node](const char* key) {
+    std::string value;
+    node->GetMetaInfo(key, &value);
+    return value;
+  };
+  const bool show_icon = read_meta("portable.appearance.show_icon") != "0";
+  const bool show_text = read_meta("portable.appearance.show_text") != "0";
+  if (!show_text) {
+    child_menu_item->SetTitle(std::u16string());
+  }
+  if (!show_icon) {
+    child_menu_item->SetIcon(ui::ImageModel());
+  } else {
+    const std::string icon_name = read_meta("portable.appearance.icon_file");
+    const std::string expected_name = base::NumberToString(node->id()) + ".png";
+    bool custom_icon_set = false;
+    if (icon_name == expected_name) {
+      const base::FilePath icon_path = profile_->GetPath().DirName()
+          .AppendASCII("BookmarkIcons").AppendASCII(expected_name);
+      const auto icon_size = base::GetFileSize(icon_path);
+      std::string png_data;
+      if (icon_size && *icon_size >= 24 && *icon_size <= 2 * 1024 * 1024 &&
+          base::ReadFileToString(icon_path, &png_data) && png_data.size() >= 24 &&
+          static_cast<unsigned char>(png_data[0]) == 0x89 &&
+          png_data.substr(1, 3) == "PNG" && png_data.substr(12, 4) == "IHDR") {
+        gfx::Image custom_icon = gfx::Image::CreateFrom1xPNGBytes(
+            base::span<const uint8_t>(
+                reinterpret_cast<const uint8_t*>(png_data.data()), png_data.size()));
+        if (!custom_icon.IsEmpty()) {
+          child_menu_item->SetIcon(ui::ImageModel::FromImage(custom_icon));
+          custom_icon_set = true;
+        }
+      }
+    }
+    if (!custom_icon_set && node->url().SchemeIs("javascript")) {
+      static constexpr gfx::PathElement kPortableJavascriptBookmarkPath[] = {
+          gfx::CANVAS_DIMENSIONS, 24,
+          gfx::NEW_PATH, gfx::STROKE, 2.0f,
+          gfx::MOVE_TO, 3.0f, 4.0f,
+          gfx::LINE_TO, 10.5f, 4.0f,
+          gfx::MOVE_TO, 8.5f, 4.0f,
+          gfx::LINE_TO, 8.5f, 16.0f,
+          gfx::CUBIC_TO, 8.5f, 19.0f, 6.6f, 21.0f, 4.4f, 21.0f,
+          gfx::CUBIC_TO, 2.7f, 21.0f, 1.6f, 20.0f, 1.0f, 18.2f,
+          gfx::NEW_PATH, gfx::STROKE, 2.0f,
+          gfx::MOVE_TO, 22.5f, 7.0f,
+          gfx::CUBIC_TO, 21.5f, 5.0f, 19.5f, 4.0f, 16.8f, 4.0f,
+          gfx::CUBIC_TO, 14.0f, 4.0f, 12.2f, 5.5f, 12.2f, 8.0f,
+          gfx::CUBIC_TO, 12.2f, 10.5f, 14.3f, 11.7f, 17.1f, 12.7f,
+          gfx::CUBIC_TO, 19.9f, 13.7f, 22.0f, 15.0f, 22.0f, 17.5f,
+          gfx::CUBIC_TO, 22.0f, 20.0f, 19.8f, 21.5f, 16.7f, 21.5f,
+          gfx::CUBIC_TO, 14.2f, 21.5f, 12.0f, 20.5f, 10.8f, 18.7f,
+      };
+      static const gfx::VectorIconRep kPortableJavascriptBookmarkReps[] = {
+          {kPortableJavascriptBookmarkPath},
+      };
+      static constexpr gfx::VectorIcon kPortableJavascriptBookmarkIcon(
+          kPortableJavascriptBookmarkReps, 1, "portable_javascript_bookmark_menu");
+      child_menu_item->SetIcon(ui::ImageModel::FromVectorIcon(
+          kPortableJavascriptBookmarkIcon, SkColorSetRGB(80, 180, 255), 16));
+    }
+  }
+  const std::string color_value = read_meta("portable.appearance.text_color");
+  if (!color_value.empty()) {
+    std::string color_text = color_value;
+    if (color_text.front() == '#') color_text.erase(color_text.begin());
+    uint32_t rgb = 0;
+    if (color_text.size() == 6 && base::HexStringToUInt(color_text, &rgb)) {
+      child_menu_item->SetPortableBookmarkLabelColor(
+          SkColorSetRGB((rgb >> 16) & 0xff, (rgb >> 8) & 0xff, rgb & 0xff));
+    }
+  } else if (node->url().SchemeIs("javascript")) {
+    child_menu_item->SetPortableBookmarkLabelColor(SkColorSetRGB(80, 180, 255));
+  }
+  const bool bold = read_meta("portable.appearance.bold") == "1";
+  const bool italic = read_meta("portable.appearance.italic") == "1";
+  int font_size = 0;
+  base::StringToInt(read_meta("portable.appearance.font_size"), &font_size);
+  if (bold || italic || (font_size >= 8 && font_size <= 24)) {
+    child_menu_item->SetPortableBookmarkFont(font_size, bold, italic);
+  }
+'''
+        source = replace_once(source, anchor, anchor + style_code,
+                              f"{rel}: per-bookmark folder menu styling")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
@@ -353,16 +981,21 @@ def main() -> int:
         root = Path(sys.argv[1]).resolve()
         if not (root / "chrome/VERSION").is_file():
             raise RuntimeError(f"Not a Chromium source tree: {root}")
-        verify_dialog_delegate_passkey_api(root)
-        patch_header(root)
-        patch_source(root)
+        # The input source must already have been processed by the appearance
+        # and runtime processors from the repository's existing build hook.
+        patch_bookmark_editor(root)
+        add_message_handler(root)
+        patch_bookmarks_webui(root)
+        patch_background_and_autohide(root)
+        patch_menu_item_view(root)
+        patch_bookmark_folder_menu(root)
         print(
-            "Applied separate native bookmark-appearance dialog: compact Edit Bookmark button, "
-            "scrollable styling controls, and fixed Save/Cancel actions."
+            "Applied portable bookmark appearance editor tab, WebUI save/load, "
+            "hover-pill color, bookmark-bar reveal fix and folder-menu styling."
         )
         return 0
     except Exception as exc:
-        print(f"ERROR applying portable bookmark editor window: {exc}", file=sys.stderr)
+        print(f"ERROR applying portable bookmark appearance tab editor: {exc}", file=sys.stderr)
         return 1
 
 
