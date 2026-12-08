@@ -464,8 +464,8 @@ def patch_bookmarks_webui(root: Path) -> None:
       return;
     }
     try {
-      const data = await sendWithPromise<PortableBookmarkAppearanceData>(
-          'getPortableBookmarkAppearance', bookmarkId);
+      const data = await sendWithPromise(
+          'getPortableBookmarkAppearance', bookmarkId) as PortableBookmarkAppearanceData;
       if (!data || !data.id) {
         throw new Error('Закладка не найдена или недоступна для изменения');
       }
@@ -493,7 +493,7 @@ def patch_bookmarks_webui(root: Path) -> None:
         input.style.cssText = fieldStyle;
         return input;
       };
-      const addRow = (labelText: string, control: HTMLElement): HTMLDivElement => {
+      const addRow = (labelText: string, control: HTMLElement): HTMLLabelElement => {
         const row = document.createElement('label');
         row.style.cssText = 'display:grid;grid-template-columns:minmax(130px,190px) minmax(0,1fr);align-items:center;gap:14px;';
         const label = document.createElement('span');
@@ -631,7 +631,7 @@ def patch_bookmarks_webui(root: Path) -> None:
         save.disabled = true;
         status.textContent = 'Сохранение…';
         try {
-          const saved = await sendWithPromise<boolean>(
+          const saved = await sendWithPromise(
               'setPortableBookmarkAppearance', {
                 id: data.id,
                 showIcon: showIcon.checked,
@@ -648,7 +648,7 @@ def patch_bookmarks_webui(root: Path) -> None:
                 padding: padding.value.trim(),
                 iconData,
                 removeIcon,
-              });
+              }) as boolean;
           if (!saved) throw new Error('Не удалось сохранить оформление. Проверьте значения полей.');
           window.location.assign('chrome://bookmarks/');
         } catch (error) {
@@ -734,8 +734,8 @@ def patch_background_and_autohide(root: Path) -> None:
         f"{rel}: bookmark-bar preference include")
     # The reveal observer must also see events crossing Chromium's child/native
     # targets. The application monitor is the same pattern used by Views' own
-    # MouseWatcher. The OnEvent guard below checks the user's visibility pref,
-    # not the transient HIDDEN state imposed by auto-hide itself.
+    # MouseWatcher; the state guard is intentionally retained so a user-disabled
+    # bookmark bar can never be revealed by this feature.
     old_monitor = "views::EventMonitor::CreateWindowMonitor("
     new_monitor = "views::EventMonitor::CreateApplicationMonitor("
     if old_monitor in source:
@@ -744,40 +744,18 @@ def patch_background_and_autohide(root: Path) -> None:
         source = source.replace(old_monitor, new_monitor, 1)
     elif new_monitor not in source:
         raise RuntimeError(f"{rel}: bookmark-bar EventMonitor factory not found")
-    # The runtime processor inserts the state guard with Chromium-style
-    # continuation indentation. Match it inside OnEvent() only, rather than
-    # relying on an exact number of spaces or searching the whole translation unit.
-    event_signature = "void BrowserView::OnEvent(const ui::Event& event) {"
-    event_start, event_end = function_bounds(
-        source, event_signature, f"{rel}: bookmark-bar auto-hide OnEvent"
-    )
-    event_body = source[event_start:event_end]
-    state_guard = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)bookmark_bar_state\(\) != BookmarkBar::SHOW\) \{[ \t]*$"
-    )
-    matches = list(state_guard.finditer(event_body))
-    preference_guard = re.compile(
-        r"(?m)^[ \t]*!browser_->GetProfile\(\)->GetPrefs\(\)->GetBoolean\(\n"
-        r"[ \t]*bookmarks::prefs::kShowBookmarkBar\)\) \{$"
-    )
-    if len(matches) == 1:
-        indent = matches[0].group("indent")
-        replacement = (
-            f"{indent}!browser_->GetProfile()->GetPrefs()->GetBoolean(\n"
-            f"{indent}    bookmarks::prefs::kShowBookmarkBar)) {{"
-        )
-        event_body = state_guard.sub(replacement, event_body, count=1)
-        source = source[:event_start] + event_body + source[event_end:]
-    elif len(matches) == 0 and len(list(preference_guard.finditer(event_body))) == 1:
-        # Already migrated by a previous run.
-        pass
-    else:
+    hidden_state_guard = '''      bookmark_bar_state() != BookmarkBar::SHOW) {'''
+    preference_guard = '''      !browser_->GetProfile()->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kShowBookmarkBar)) {'''
+    if hidden_state_guard in source:
+        source = source.replace(hidden_state_guard, preference_guard, 1)
+    elif preference_guard not in source:
         raise RuntimeError(
-            f"{rel}: expected one old bookmark_bar_state guard or one migrated "
-            f"kShowBookmarkBar guard inside OnEvent(); found {len(matches)} old guards"
+            f"{rel}: auto-hide visibility guard is neither the known old state guard "
+            "nor the new kShowBookmarkBar preference guard"
         )
-    if state_guard.search(event_body):
-        raise RuntimeError(f"{rel}: obsolete hidden-state guard remains inside OnEvent()")
+    if "bookmark_bar_state() != BookmarkBar::SHOW" in source:
+        raise RuntimeError(f"{rel}: obsolete hidden-state guard remains in auto-hide event handler")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
