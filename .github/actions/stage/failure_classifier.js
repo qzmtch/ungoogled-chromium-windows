@@ -2,10 +2,11 @@
 
 const fs = require('fs').promises;
 const path = require('path');
-const SOURCE_EXTENSIONS = /\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m)$/i;
-const SOURCE_LITERAL_PATTERN = /["']((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m))["']/gi;
+const SOURCE_EXTENSIONS = /\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m|tsx|ts)$/i;
+const SOURCE_LITERAL_PATTERN = /["']((?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|tsx|ts))["']/gi;
 const PATCH_FILE_HEADER_PATTERN = /^\+\+\+\s+([^\s]+)/gm;
 const COMPILER_DIAGNOSTIC_PATTERN = /([A-Za-z0-9_.:+/\\-]+\.(?:c|cc|cpp|cxx|h|hh|hpp|mm|m))(?:(?:\(\d+(?:,\d+)?\))|(?::\d+(?::\d+)?)):\s*(?:fatal\s+)?error:/gi;
+const TYPESCRIPT_DIAGNOSTIC_PATTERN = /([A-Za-z0-9_.:+/\\-]+\.tsx?)(?:(?:\(\d+(?:,\d+)?\))|(?::\d+(?::\d+)?))\s*:?[ \t]*(?:-\s*)?error\s+TS\d+:/gi;
 const POSTPROCESSOR_FILES = [
   'apply_portable_oscrypt.py',
   'apply_portable_device_id.py',
@@ -27,6 +28,7 @@ const KNOWN_PORTABLE_SOURCES = [
   'chrome/browser/ui/views/frame/browser_view.h',
   'chrome/browser/ui/views/tabs/tab.cc',
   'chrome/browser/ui/bookmarks/bookmark_context_menu_controller.cc',
+  'chrome/browser/resources/bookmarks/app.ts',
 ];
 function normalizeSourcePath(value) {
   let normalized = String(value).replace(/\\/g, '/');
@@ -40,6 +42,14 @@ function normalizeSourcePath(value) {
   while (normalized.startsWith('../')) normalized = normalized.slice(3);
   while (normalized.startsWith('./')) normalized = normalized.slice(2);
   if (normalized.toLowerCase().startsWith('src/')) normalized = normalized.slice(4);
+  // Chromium WebUI TypeScript diagnostics point at generated files such as
+  // gen/chrome/browser/resources/bookmarks/preprocessed/app.ts. Map them back
+  // to the source file changed by the portable bookmark editor processor.
+  const lowerNormalized = normalized.toLowerCase();
+  const genIndex = lowerNormalized.lastIndexOf('/gen/');
+  if (genIndex >= 0) normalized = normalized.slice(genIndex + 5);
+  else if (normalized.toLowerCase().startsWith('gen/')) normalized = normalized.slice(4);
+  normalized = normalized.replace(/\/preprocessed\//gi, '/');
   return normalized.toLowerCase();
 }
 async function readOptional(filePath) {
@@ -132,13 +142,16 @@ async function collectPortableOwnedSources(repositoryRoot) {
 function findPortableOwnedSourceErrors(output, ownedSources) {
   const found = new Map();
   COMPILER_DIAGNOSTIC_PATTERN.lastIndex = 0;
+  TYPESCRIPT_DIAGNOSTIC_PATTERN.lastIndex = 0;
   const lines = String(output).split(/\r?\n/);
   for (const line of lines) {
-    COMPILER_DIAGNOSTIC_PATTERN.lastIndex = 0;
-    for (const match of line.matchAll(COMPILER_DIAGNOSTIC_PATTERN)) {
-      const sourcePath = normalizeSourcePath(match[1]);
-      if (!ownedSources.has(sourcePath)) continue;
-      if (!found.has(sourcePath)) found.set(sourcePath, line.trim().slice(-1200));
+    for (const pattern of [COMPILER_DIAGNOSTIC_PATTERN, TYPESCRIPT_DIAGNOSTIC_PATTERN]) {
+      pattern.lastIndex = 0;
+      for (const match of line.matchAll(pattern)) {
+        const sourcePath = normalizeSourcePath(match[1]);
+        if (!ownedSources.has(sourcePath)) continue;
+        if (!found.has(sourcePath)) found.set(sourcePath, line.trim().slice(-1200));
+      }
     }
   }
   return Array.from(found, ([sourcePath, diagnostic]) => ({ sourcePath, diagnostic }));
