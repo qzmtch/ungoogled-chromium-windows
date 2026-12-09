@@ -695,6 +695,50 @@ def patch_bookmarks_webui(root: Path) -> None:
         source = replace_once(source, "  getDndManagerForTesting(): DndManager|null {\n",
                               method + "  getDndManagerForTesting(): DndManager|null {\n",
                               f"{rel}: editor method insertion")
+    # The method marker may predate this processor revision. Do not assume that
+    # an existing marked method already has the corrected Chromium 141 types:
+    # normalize its body on every run, without duplicating the method.
+    method_signature = "private async initializePortableAppearanceEditor_(): Promise<void> {"
+    method_start, method_end = function_bounds(
+        source, method_signature, f"{rel}: existing tab editor method"
+    )
+    method_source = source[method_start:method_end]
+
+    data_call = re.compile(
+        r"(const data = await sendWithPromise)\s*<\s*PortableBookmarkAppearanceData\s*>\s*\(\s*"
+        r"('getPortableBookmarkAppearance'\s*,\s*bookmarkId)\s*\);"
+    )
+    method_source, data_count = data_call.subn(
+        r"\1(\2) as PortableBookmarkAppearanceData;", method_source
+    )
+    if data_count > 1:
+        raise RuntimeError(f"{rel}: duplicate typed bookmark appearance load calls")
+
+    method_source, save_count = re.subn(
+        r"\bsendWithPromise\s*<\s*boolean\s*>\s*\(",
+        "sendWithPromise(",
+        method_source,
+    )
+    if save_count > 1:
+        raise RuntimeError(f"{rel}: duplicate typed bookmark appearance save calls")
+
+    method_source, row_count = re.subn(
+        r"(const addRow = \(labelText: string, control: HTMLElement\): )HTMLDivElement(\s*=>)",
+        r"\1HTMLLabelElement\2",
+        method_source,
+    )
+    if row_count > 1:
+        raise RuntimeError(f"{rel}: duplicate addRow declarations")
+
+    if "sendWithPromise<" in method_source:
+        raise RuntimeError(f"{rel}: generic sendWithPromise call remains in tab editor")
+    if "const addRow = (labelText: string, control: HTMLElement): HTMLDivElement" in method_source:
+        raise RuntimeError(f"{rel}: addRow still declares the wrong DOM return type")
+    if "const data = await sendWithPromise(" in method_source and \
+            "as PortableBookmarkAppearanceData" not in method_source:
+        raise RuntimeError(f"{rel}: bookmark appearance load result is not explicitly typed")
+
+    source = source[:method_start] + method_source + source[method_end:]
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
