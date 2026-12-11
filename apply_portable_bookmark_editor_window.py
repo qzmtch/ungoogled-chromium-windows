@@ -185,6 +185,7 @@ void BookmarksMessageHandler::HandleGetPortableBookmarkAppearance(
   base::Value::Dict result;
   result.Set("id", base::NumberToString(node->id()));
   result.Set("title", base::UTF16ToUTF8(node->GetTitle()));
+  result.Set("url", node->is_url() ? node->url().spec() : std::string());
   result.Set("showIcon", read_value("portable.appearance.show_icon") != "0");
   result.Set("showText", read_value("portable.appearance.show_text") != "0");
   result.Set("bold", read_value("portable.appearance.bold") == "1");
@@ -484,7 +485,7 @@ def patch_bookmarks_webui(root: Path) -> None:
 
       const content = document.createElement('main');
       content.style.cssText = 'flex:1;min-height:0;overflow:auto;padding:20px 28px 28px;display:grid;grid-template-columns:minmax(260px,620px);align-content:start;gap:14px;';
-      const fieldStyle = 'box-sizing:border-box;width:100%;min-height:32px;padding:6px 9px;border:1px solid var(--cr-separator-color,#c7c7c7);border-radius:6px;background:var(--cr-input-background-color,#fff);color:inherit;font:inherit;';
+      const fieldStyle = 'box-sizing:border-box;width:100%;min-height:32px;padding:6px 9px;border:1px solid color-mix(in srgb,currentColor 32%,transparent);border-radius:6px;background-color:color-mix(in srgb,currentColor 8%,transparent);color:inherit;caret-color:currentColor;font:inherit;color-scheme:inherit;';
       const makeTextInput = (value: string, placeholder = ''): HTMLInputElement => {
         const input = document.createElement('input');
         input.type = 'text';
@@ -546,10 +547,47 @@ def patch_bookmarks_webui(root: Path) -> None:
       iconControls.style.cssText = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;';
       const preview = document.createElement('img');
       preview.alt = 'Предпросмотр иконки';
-      preview.style.cssText = 'width:24px;height:24px;object-fit:contain;image-rendering:auto;';
+      preview.style.cssText = 'width:24px;height:24px;object-fit:contain;image-rendering:auto;display:none;';
+      const fallbackPreview = document.createElement('span');
+      fallbackPreview.style.cssText = 'width:24px;height:24px;display:inline-flex;align-items:center;justify-content:center;border-radius:5px;font:600 10px Arial,sans-serif;color:var(--cr-primary-text-color,#e8eaed);background:var(--cr-hover-background-color,#5f6368);';
+      const showFallbackIcon = (text: string, color = 'var(--cr-primary-text-color,#e8eaed)'): void => {
+        preview.style.display = 'none';
+        fallbackPreview.textContent = text;
+        fallbackPreview.style.color = color;
+        fallbackPreview.style.display = 'inline-flex';
+      };
+      const showDefaultIcon = (): void => {
+        if (data.url.startsWith('javascript:')) {
+          showFallbackIcon('JS', '#64b5f6');
+          return;
+        }
+        if (data.url.startsWith('data:')) {
+          showFallbackIcon('DB', '#ffb74d');
+          return;
+        }
+        if (!data.url) {
+          showFallbackIcon('DIR', 'var(--cr-secondary-text-color,#9aa0a6)');
+          return;
+        }
+        fallbackPreview.style.display = 'none';
+        preview.style.display = 'block';
+        preview.onerror = () => showFallbackIcon('WEB');
+        preview.src = `chrome://favicon2/?size=32&scaleFactor=1x&pageUrl=${encodeURIComponent(data.url)}`;
+      };
+      preview.onload = () => {
+        fallbackPreview.style.display = 'none';
+        preview.style.display = 'block';
+      };
       let iconData = data.iconData || '';
       let removeIcon = false;
-      if (iconData) preview.src = `data:image/png;base64,${iconData}`;
+      if (iconData) {
+        preview.onerror = () => showDefaultIcon();
+        preview.src = `data:image/png;base64,${iconData}`;
+        preview.style.display = 'block';
+        fallbackPreview.style.display = 'none';
+      } else {
+        showDefaultIcon();
+      }
       const fileInput = document.createElement('input');
       fileInput.type = 'file';
       fileInput.accept = 'image/png,.png';
@@ -567,6 +605,7 @@ def patch_bookmarks_webui(root: Path) -> None:
         iconData = '';
         removeIcon = true;
         preview.removeAttribute('src');
+        showDefaultIcon();
         fileInput.value = '';
       });
       fileInput.addEventListener('change', async () => {
@@ -599,13 +638,16 @@ def patch_bookmarks_webui(root: Path) -> None:
           });
           iconData = dataUrl.substring(dataUrl.indexOf(',') + 1);
           removeIcon = false;
+          preview.onerror = () => showDefaultIcon();
           preview.src = dataUrl;
+          preview.style.display = 'block';
+          fallbackPreview.style.display = 'none';
           status.textContent = '';
         } catch (error) {
           status.textContent = error instanceof Error ? error.message : String(error);
         }
       });
-      iconControls.append(preview, chooseButton, removeButton, fileInput);
+      iconControls.append(preview, fallbackPreview, chooseButton, removeButton, fileInput);
       iconRow.append(iconLabel, iconControls);
       content.append(iconRow);
 
@@ -650,7 +692,10 @@ def patch_bookmarks_webui(root: Path) -> None:
                 removeIcon,
               });
           if (!saved) throw new Error('Не удалось сохранить оформление. Проверьте значения полей.');
-          window.location.assign('chrome://bookmarks/');
+          status.style.color = 'var(--cr-success-color,#188038)';
+          status.textContent = 'Оформление сохранено';
+          save.disabled = false;
+          removeIcon = false;
         } catch (error) {
           status.textContent = error instanceof Error ? error.message : String(error);
           save.disabled = false;
@@ -672,6 +717,7 @@ def patch_bookmarks_webui(root: Path) -> None:
         interface = r'''interface PortableBookmarkAppearanceData {
   id: string;
   title: string;
+  url: string;
   showIcon: boolean;
   showText: boolean;
   bold: boolean;
@@ -769,60 +815,7 @@ def patch_background_and_autohide(root: Path) -> None:
             raise RuntimeError(f"{rel}: could not replace rectangular background with hover-pill color")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
-    rel = "chrome/browser/ui/views/frame/browser_view.cc"
-    path, source = read_source(root, rel)
-    source = ensure_include(
-        source,
-        '#include "components/bookmarks/common/bookmark_pref_names.h"\n',
-        '#include "chrome/browser/profiles/profile.h"\n',
-        f"{rel}: bookmark-bar preference include")
-    # The reveal observer must also see events crossing Chromium's child/native
-    # targets. The application monitor is the same pattern used by Views' own
-    # MouseWatcher. The OnEvent guard below checks the user's visibility pref,
-    # not the transient HIDDEN state imposed by auto-hide itself.
-    old_monitor = "views::EventMonitor::CreateWindowMonitor("
-    new_monitor = "views::EventMonitor::CreateApplicationMonitor("
-    if old_monitor in source:
-        if source.count(old_monitor) != 1:
-            raise RuntimeError(f"{rel}: ambiguous bookmark-bar EventMonitor factory")
-        source = source.replace(old_monitor, new_monitor, 1)
-    elif new_monitor not in source:
-        raise RuntimeError(f"{rel}: bookmark-bar EventMonitor factory not found")
-    # The runtime processor inserts the state guard with Chromium-style
-    # continuation indentation. Match it inside OnEvent() only, rather than
-    # relying on an exact number of spaces or searching the whole translation unit.
-    event_signature = "void BrowserView::OnEvent(const ui::Event& event) {"
-    event_start, event_end = function_bounds(
-        source, event_signature, f"{rel}: bookmark-bar auto-hide OnEvent"
-    )
-    event_body = source[event_start:event_end]
-    state_guard = re.compile(
-        r"(?m)^(?P<indent>[ \t]*)bookmark_bar_state\(\) != BookmarkBar::SHOW\) \{[ \t]*$"
-    )
-    matches = list(state_guard.finditer(event_body))
-    preference_guard = re.compile(
-        r"(?m)^[ \t]*!browser_->GetProfile\(\)->GetPrefs\(\)->GetBoolean\(\n"
-        r"[ \t]*bookmarks::prefs::kShowBookmarkBar\)\) \{$"
-    )
-    if len(matches) == 1:
-        indent = matches[0].group("indent")
-        replacement = (
-            f"{indent}!browser_->GetProfile()->GetPrefs()->GetBoolean(\n"
-            f"{indent}    bookmarks::prefs::kShowBookmarkBar)) {{"
-        )
-        event_body = state_guard.sub(replacement, event_body, count=1)
-        source = source[:event_start] + event_body + source[event_end:]
-    elif len(matches) == 0 and len(list(preference_guard.finditer(event_body))) == 1:
-        # Already migrated by a previous run.
-        pass
-    else:
-        raise RuntimeError(
-            f"{rel}: expected one old bookmark_bar_state guard or one migrated "
-            f"kShowBookmarkBar guard inside OnEvent(); found {len(matches)} old guards"
-        )
-    if state_guard.search(event_body):
-        raise RuntimeError(f"{rel}: obsolete hidden-state guard remains inside OnEvent()")
-    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+    restore_v7_bookmark_bar_autohide(root)
 
 
 def patch_menu_item_view(root: Path) -> None:
@@ -1040,6 +1033,668 @@ def patch_bookmark_folder_menu(root: Path) -> None:
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
+
+def restore_v7_bookmark_bar_autohide(root: Path) -> None:
+    """Restore the V7 native-window pre-target mouse handler, with the hidden-state guard fixed."""
+    rel_h = "chrome/browser/ui/views/frame/browser_view.h"
+    path_h, header = read_source(root, rel_h)
+    header = header.replace('#include "ui/events/event_observer.h"\n', '')
+    header = header.replace('#include "ui/views/event_monitor.h"\n', '')
+    for include in ('#include "ui/events/event_handler.h"\n', '#include "ui/events/event.h"\n'):
+        if include not in header:
+            anchor = '#include "ui/views/window/client_view.h"\n'
+            if header.count(anchor) != 1:
+                raise RuntimeError(f"{rel_h}: client_view include anchor missing")
+            header = header.replace(anchor, include + anchor, 1)
+    header = header.replace('                    public ui::EventObserver,\n', '')
+    # ui::EventHandler is already inherited through views::ClientView -> views::View.
+    # A direct base here is ambiguous and is intentionally not added.
+    header = header.replace('                    public ui::EventHandler,\n', '')
+    header = header.replace('  void OnEvent(const ui::Event& event) override;\n', '')
+    if 'void OnMouseEvent(ui::MouseEvent* event) override;' not in header:
+        anchor = '  void BookmarkBarStateChanged(\n      BookmarkBar::AnimateChangeType change_type) override;\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f"{rel_h}: BookmarkBarStateChanged declaration anchor missing")
+        header = header.replace(anchor, anchor + '  void OnMouseEvent(ui::MouseEvent* event) override;\n', 1)
+    if 'class EventTarget;' not in header:
+        ns = re.search(r'namespace ui \{\n', header)
+        if not ns:
+            raise RuntimeError(f"{rel_h}: ui namespace forward declaration missing")
+        header = header[:ns.end()] + 'class EventTarget;\n' + header[ns.end():]
+    header = header.replace('  std::unique_ptr<views::EventMonitor> portable_bookmark_bar_event_monitor_;\n', '')
+    if 'raw_ptr<ui::EventTarget> portable_bookmark_bar_event_target_' not in header:
+        anchor = '  bool portable_bookmark_bar_revealed_ = false;\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f"{rel_h}: bookmark-bar reveal state anchor missing")
+        header = header.replace(anchor, anchor +
+            '  raw_ptr<ui::EventTarget> portable_bookmark_bar_event_target_ = nullptr;\n', 1)
+    if 'OnEvent(const ui::Event& event)' in header or 'EventMonitor' in header:
+        raise RuntimeError(f"{rel_h}: EventMonitor declarations remain")
+    write_if_changed(path_h, path_h.read_text(encoding='utf-8'), header)
+
+    rel = "chrome/browser/ui/views/frame/browser_view.cc"
+    path, source = read_source(root, rel)
+    source = source.replace('#include "ui/events/event_observer.h"\n', '')
+    source = source.replace('#include "ui/views/event_monitor.h"\n', '')
+    for include in (
+        '#include "components/bookmarks/common/bookmark_pref_names.h"\n',
+        '#include "components/prefs/pref_service.h"\n',
+        '#include "ui/events/event.h"\n',
+        '#include "ui/events/event_target.h"\n',
+    ):
+        if include not in source:
+            anchor = '#include "chrome/browser/profiles/profile.h"\n'
+            if source.count(anchor) != 1:
+                raise RuntimeError(f"{rel}: profile include anchor missing")
+            source = source.replace(anchor, anchor + include, 1)
+
+    on_event_sig = 'void BrowserView::OnEvent(const ui::Event& event) {'
+    if on_event_sig in source:
+        os, oe = function_bounds(source, on_event_sig, f"{rel}: obsolete EventMonitor callback")
+        source = source[:os] + source[oe:]
+    # The EventMonitor creation/reset blocks are removed below, after the
+    # callback body has been deleted. At this point only reject a surviving
+    # OnEvent implementation; the member references are intentionally cleaned
+    # up in AddedToWidget()/RemovedFromWidget() next.
+    if 'OnEvent(const ui::Event& event)' in source:
+        raise RuntimeError(f"{rel}: EventMonitor callback remains after restoration")
+
+    on_mouse_sig = 'void BrowserView::OnMouseEvent(ui::MouseEvent* event) {'
+    if on_mouse_sig not in source:
+        on_mouse = r'''void BrowserView::OnMouseEvent(ui::MouseEvent* event) {
+  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_MOUSE_EVENT
+  if (!event || (event->type() != ui::ET_MOUSE_MOVED &&
+                 event->type() != ui::ET_MOUSE_ENTERED)) {
+    return;
+  }
+  if (!browser_ || !bookmark_bar_view_ ||
+      !browser_->GetProfile()->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kPortableBookmarkBarAutoHide) ||
+      !browser_->GetProfile()->GetPrefs()->GetBoolean(
+          bookmarks::prefs::kShowBookmarkBar) || !event->target()) {
+    return;
+  }
+
+  const gfx::Point screen_point =
+      event->target()->GetScreenLocation(*event);
+  bool should_reveal = portable_bookmark_bar_revealed_;
+  LocationBarView* location_bar = GetLocationBarView();
+  if (!should_reveal && location_bar &&
+      location_bar->GetBoundsInScreen().Contains(screen_point)) {
+    should_reveal = true;
+  } else if (should_reveal &&
+             screen_point.y() > bookmark_bar_view_->GetBoundsInScreen().bottom()) {
+    should_reveal = false;
+  }
+
+  if (should_reveal == portable_bookmark_bar_revealed_) {
+    return;
+  }
+  portable_bookmark_bar_revealed_ = should_reveal;
+  bookmark_bar_view_->SetBookmarkBarState(
+      should_reveal ? BookmarkBar::SHOW : BookmarkBar::HIDDEN,
+      BookmarkBar::ANIMATE_STATE_CHANGE);
+  InvalidateLayout();
+}
+
+'''
+        anchor = 'void BrowserView::AddedToWidget() {\n'
+        if source.count(anchor) != 1:
+            raise RuntimeError(f"{rel}: AddedToWidget anchor missing for V7 mouse handler")
+        source = source.replace(anchor, on_mouse + anchor, 1)
+    else:
+        os, oe = function_bounds(source, on_mouse_sig, f"{rel}: V7 OnMouseEvent")
+        body = source[os:oe]
+        old_guard = 'bookmark_bar_state() != BookmarkBar::SHOW'
+        new_guard = '!browser_->GetProfile()->GetPrefs()->GetBoolean(\n          bookmarks::prefs::kShowBookmarkBar)'
+        if old_guard in body:
+            body = body.replace(old_guard, new_guard, 1)
+        elif 'bookmarks::prefs::kShowBookmarkBar' not in body:
+            raise RuntimeError(f"{rel}: V7 OnMouseEvent visibility guard is not recognized")
+        source = source[:os] + body + source[oe:]
+
+    pref_sig = 'void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {'
+    if pref_sig in source:
+        ps, pe = function_bounds(source, pref_sig, f"{rel}: auto-hide pref callback")
+        pref_body = r'''void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
+  if (!browser_ || !bookmark_bar_view_) {
+    return;
+  }
+  PrefService* prefs = browser_->GetProfile()->GetPrefs();
+  const bool auto_hide =
+      prefs->GetBoolean(bookmarks::prefs::kPortableBookmarkBarAutoHide);
+  const bool show_bookmarks_bar =
+      prefs->GetBoolean(bookmarks::prefs::kShowBookmarkBar);
+  portable_bookmark_bar_revealed_ = false;
+  const BookmarkBar::State next_state =
+      show_bookmarks_bar && auto_hide ? BookmarkBar::HIDDEN
+      : show_bookmarks_bar       ? BookmarkBar::SHOW
+                                 : BookmarkBar::HIDDEN;
+  bookmark_bar_view_->SetBookmarkBarState(
+      next_state, BookmarkBar::DONT_ANIMATE_STATE_CHANGE);
+  PreferredSizeChanged();
+  InvalidateLayout();
+}'''
+        source = source[:ps] + pref_body + source[pe:]
+
+    added_sig = 'void BrowserView::AddedToWidget() {'
+    as_, ae = function_bounds(source, added_sig, f"{rel}: AddedToWidget")
+    added = source[as_:ae]
+    reg_marker = 'PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER'
+    if reg_marker not in added:
+        init_anchor = '  InitializePortableCompactUiPref();\n'
+        if added.count(init_anchor) != 1:
+            raise RuntimeError(f"{rel}: InitializePortableCompactUiPref anchor not found once")
+        reg = r'''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER
+  if (!portable_bookmark_bar_event_target_ && GetWidget() &&
+      GetWidget()->GetNativeView()) {
+    portable_bookmark_bar_event_target_ = GetWidget()->GetNativeView();
+    portable_bookmark_bar_event_target_->AddPreTargetHandler(this);
+  }
+'''
+        added = added.replace(init_anchor, init_anchor + reg, 1)
+        source = source[:as_] + added + source[ae:]
+
+    # The runtime processor created a Views EventMonitor in AddedToWidget().
+    # Remove that exact block so the native-window pre-target handler is the
+    # only active auto-hide event source.
+    as_, ae = function_bounds(source, added_sig, f"{rel}: AddedToWidget EventMonitor cleanup")
+    added = source[as_:ae]
+    monitor_pattern = re.compile(
+        r"(?ms)^  if \(!portable_bookmark_bar_event_monitor_ && GetWidget\(\) &&\n"
+        r"      GetWidget\(\)->GetNativeWindow\(\)\) \{\n"
+        r".*?^  \}\n"
+    )
+    monitor_matches = list(monitor_pattern.finditer(added))
+    if len(monitor_matches) == 1:
+        added = monitor_pattern.sub("", added, count=1)
+        source = source[:as_] + added + source[ae:]
+    elif len(monitor_matches) != 0:
+        raise RuntimeError(f"{rel}: ambiguous EventMonitor creation block in AddedToWidget")
+
+    removed_sig = 'void BrowserView::RemovedFromWidget() {'
+    rs, re_ = function_bounds(source, removed_sig, f"{rel}: RemovedFromWidget")
+    removed = source[rs:re_]
+    removed = removed.replace('  portable_bookmark_bar_event_monitor_.reset();\n', '')
+    unregister_marker = 'PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER'
+    if unregister_marker not in removed:
+        unregister = r'''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER
+  if (portable_bookmark_bar_event_target_) {
+    portable_bookmark_bar_event_target_->RemovePreTargetHandler(this);
+    portable_bookmark_bar_event_target_ = nullptr;
+  }
+'''
+        removed = removed.replace(removed_sig + '\n', removed_sig + '\n' + unregister, 1)
+        source = source[:rs] + removed + source[re_:]
+
+    on_event_sig = 'void BrowserView::OnEvent(const ui::Event& event) {'
+    if on_event_sig in source:
+        raise RuntimeError(f"{rel}: EventMonitor callback remains after migration")
+    if 'CreateWindowMonitor(' in source or 'CreateApplicationMonitor(' in source or 'EventMonitor' in source:
+        raise RuntimeError(f"{rel}: EventMonitor code still remains")
+    if source.count('PORTABLE_BOOKMARK_BAR_AUTOHIDE_MOUSE_EVENT') != 1:
+        raise RuntimeError(f"{rel}: expected exactly one V7 mouse-event marker")
+    mouse_start, mouse_end = function_bounds(source, on_mouse_sig, f"{rel}: restored mouse handler")
+    if 'bookmarks::prefs::kShowBookmarkBar' not in source[mouse_start:mouse_end]:
+        raise RuntimeError(f"{rel}: restored mouse handler still lacks normal show-pref guard")
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+
+def patch_browser_compact_refresh(root: Path) -> None:
+    rel = 'chrome/browser/ui/views/frame/browser_view.cc'
+    path, source = read_source(root, rel)
+    include = '#include "chrome/browser/ui/views/tabs/tab.h"\n'
+    if include not in source:
+        anchor = '#include "chrome/browser/ui/views/tabs/tab_strip.h"\n'
+        source = ensure_include(source, include, anchor, f'{rel}: Tab include')
+    sig = 'void BrowserView::OnPortableCompactUiPrefChanged() {'
+    st, en = function_bounds(source, sig, f'{rel}: compact UI callback')
+    body = source[st:en]
+    marker = 'PORTABLE_COMPACT_REFRESH_EXISTING_TABS'
+    if marker not in body:
+        pattern = re.compile(r'(?m)^(?P<indent>[ \t]*)portable_tab_strip->InvalidateLayout\(\);[ \t]*$')
+        matches = list(pattern.finditer(body))
+        if len(matches) != 1:
+            raise RuntimeError(f'{rel}: tab strip InvalidateLayout anchor not found once')
+        match = matches[0]
+        indent = match.group('indent')
+        child = indent + '  '
+        refresh_lines = [
+            f"{indent}// PORTABLE_COMPACT_REFRESH_EXISTING_TABS",
+            f"{indent}for (int i = 0; i < portable_tab_strip->GetTabCount(); ++i) {{",
+            f"{child}if (Tab* tab = portable_tab_strip->tab_at(i)) {{",
+            f"{child}  tab->InvalidateLayout();",
+            f"{child}}}",
+            f"{indent}}}",
+        ]
+        addition = match.group(0) + "\n" + "\n".join(refresh_lines)
+        body = body[:match.start()] + addition + body[match.end():]
+        source = source[:st] + body + source[en:]
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+
+def patch_compact_location_bar_alignment(root: Path) -> None:
+    rel = 'chrome/browser/ui/views/location_bar/location_bar_view.cc'
+    path, source = read_source(root, rel)
+    for include in (
+        '#include "chrome/browser/ui/layout_constants.h"\n',
+        '#include "ui/base/pointer/touch_ui_controller.h"\n',
+    ):
+        if include not in source:
+            anchor = '#include "chrome/browser/ui/views/location_bar/location_bar_view.h"\n'
+            if source.count(anchor) != 1:
+                raise RuntimeError(f'{rel}: LocationBarView include anchor missing')
+            source = source.replace(anchor, include + anchor, 1)
+    sig = 'void LocationBarView::Layout(PassKey) {'
+    st, en = function_bounds(source, sig, f'{rel}: Layout')
+    body = source[st:en]
+    marker = 'PORTABLE_COMPACT_LOCATION_DECORATIONS_UPSHIFT'
+    if marker not in body:
+        anchor = '''  const int vertical_padding =
+      GetLayoutConstant(LOCATION_BAR_PAGE_INFO_ICON_VERTICAL_PADDING);
+'''
+        addition = anchor + '''  // PORTABLE_COMPACT_LOCATION_DECORATIONS_UPSHIFT
+  // Shift only the inner controls upward by one DIP in desktop compact mode.
+  // Keep the original height calculation so touch UI and vertical extents remain unchanged.
+  const int decoration_y =
+      vertical_padding -
+      (!ui::TouchUiController::Get()->touch_ui() &&
+               IsPortableCompactUiEnabled()
+           ? 1
+           : 0);
+'''
+        if body.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: vertical padding declaration anchor mismatch')
+        body = body.replace(anchor, addition, 1)
+        body, decoration_count = re.subn(
+            r'AddDecoration\(\s*vertical_padding\s*,',
+            'AddDecoration(decoration_y,',
+            body,
+        )
+        if decoration_count < 2:
+            raise RuntimeError(f'{rel}: expected multiple decoration positions, found {decoration_count}')
+        source = source[:st] + body + source[en:]
+    elif 'const int decoration_y' not in body:
+        raise RuntimeError(f'{rel}: compact location alignment marker is incomplete')
+    if re.search(r'AddDecoration\(\s*vertical_padding\s*,', body):
+        raise RuntimeError(f'{rel}: old decoration vertical positioning remains')
+    if 'gfx::Rect location_bounds(0, vertical_padding,' not in body:
+        raise RuntimeError(f'{rel}: omnibox text bounds were unexpectedly changed')
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+
+def patch_bookmark_duplicate_drop(root: Path) -> None:
+    rel = 'chrome/browser/ui/bookmarks/bookmark_ui_operations_helper.cc'
+    path, source = read_source(root, rel)
+
+    # The native clipboard path already calls MakeTitleUnique(), but its old
+    # guard additionally depends on IsBookmarked(). Calling the helper for any
+    # single URL is safe: MakeTitleUnique() changes the title only when the
+    # destination folder already contains the same URL/title combination.
+    paste_sig = 'void BookmarkUIOperationsHelper::PasteFromClipboard(size_t index) {'
+    paste_start, paste_end = function_bounds(source, paste_sig, f'{rel}: PasteFromClipboard')
+    paste_body = source[paste_start:paste_end]
+    paste_marker = 'PORTABLE_BOOKMARK_PASTE_UNIQUE_TITLE'
+    if paste_marker not in paste_body:
+        old_guard = """  if (bookmark_data.size() == 1 &&
+      model()->IsBookmarked(bookmark_data.elements[0].url)) {
+    MakeTitleUnique(bookmark_data.elements[0].url,
+                    &bookmark_data.elements[0].title);
+  }"""
+        new_guard = """  // PORTABLE_BOOKMARK_PASTE_UNIQUE_TITLE
+  if (bookmark_data.has_single_url()) {
+    MakeTitleUnique(bookmark_data.elements[0].url,
+                    &bookmark_data.elements[0].title);
+  }"""
+        if paste_body.count(old_guard) != 1:
+            raise RuntimeError(f'{rel}: original clipboard unique-title guard not found once')
+        paste_body = paste_body.replace(old_guard, new_guard, 1)
+        source = source[:paste_start] + paste_body + source[paste_end:]
+
+    sig = 'ui::mojom::DragOperation BookmarkUIOperationsHelper::DropBookmarks('
+    st, en = function_bounds(source, sig, f'{rel}: DropBookmarks')
+    body = source[st:en]
+    marker = 'PORTABLE_BOOKMARK_COPY_UNIQUE_TITLE'
+    if marker not in body:
+        anchor = '  CHECK(!target_parent()->IsManaged());\n'
+        if body.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: DropBookmarks managed-parent check missing')
+        helper = r'''  // PORTABLE_BOOKMARK_COPY_UNIQUE_TITLE
+  auto add_copy_with_unique_title = [this, index](const BookmarkNodeData& original_data) {
+    BookmarkNodeData copy_data(original_data);
+    if (copy_data.has_single_url()) {
+      MakeTitleUnique(copy_data.elements[0].url, &copy_data.elements[0].title);
+    }
+    AddNodesAsCopiesOfNodeData(copy_data, index);
+  };
+'''
+        body = body.replace(anchor, anchor + helper, 1)
+        body, count = re.subn(r'AddNodesAsCopiesOfNodeData\(data, index\);',
+                              'add_copy_with_unique_title(data);', body)
+        if count != 2:
+            raise RuntimeError(f'{rel}: expected two copy call sites inside DropBookmarks, found {count}')
+        source = source[:st] + body + source[en:]
+    elif body.count('add_copy_with_unique_title(data);') != 2:
+        raise RuntimeError(f'{rel}: duplicate-title drop migration is incomplete')
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+
+def patch_tab_search_button(root: Path) -> None:
+    pref = 'kPortableTabSearchButtonVisible'
+    rel = 'chrome/common/pref_names.h'
+    path, source = read_source(root, rel)
+    if pref not in source:
+        match = re.search(r'(?m)^inline constexpr char kTabSearchRightAligned\[\] = [^\n]+;\n', source)
+        if not match:
+            raise RuntimeError(f'{rel}: kTabSearchRightAligned declaration not found')
+        declaration = match.group(0) + '\n// Whether to display the leading tab-search button in the tab strip.\ninline constexpr char kPortableTabSearchButtonVisible[] = "tab_search.portable_button_visible";\n'
+        source = source[:match.start()] + declaration + source[match.end():]
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel = 'chrome/browser/ui/tabs/tab_strip_prefs.cc'
+    path, source = read_source(root, rel)
+    if pref not in source:
+        anchor = '  registry->RegisterBooleanPref(prefs::kTabSearchRightAligned,\n                                GetDefaultTabSearchRightAligned());\n'
+        if source.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: RegisterProfilePrefs tab search pref anchor missing')
+        source = source.replace(anchor, anchor + '  registry->RegisterBooleanPref(prefs::kPortableTabSearchButtonVisible, true);\n', 1)
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel_h = 'chrome/browser/ui/views/frame/tab_strip_region_view.h'
+    path_h, header = read_source(root, rel_h)
+    if '#include "components/prefs/pref_change_registrar.h"\n' not in header:
+        anchor = '#include "base/memory/raw_ptr.h"\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f'{rel_h}: raw_ptr include anchor missing')
+        header = header.replace(anchor, anchor + '#include "components/prefs/pref_change_registrar.h"\n', 1)
+    if 'bool HasActiveTabSearchContent();' not in header:
+        anchor = '  void UpdateTabStripMargin();\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f'{rel_h}: UpdateTabStripMargin declaration missing')
+        header = header.replace(anchor, anchor + '  bool HasActiveTabSearchContent();\n', 1)
+    if 'void UpdatePortableTabSearchVisibility();' not in header:
+        anchor = '  bool HasActiveTabSearchContent();\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f'{rel_h}: tab search content helper declaration missing')
+        header = header.replace(anchor, anchor + '  void UpdatePortableTabSearchVisibility();\n', 1)
+    if 'PrefChangeRegistrar portable_tab_search_pref_change_registrar_' not in header:
+        anchor = '  raw_ptr<const Profile> profile_ = nullptr;\n'
+        if header.count(anchor) != 1:
+            raise RuntimeError(f'{rel_h}: profile_ member anchor missing')
+        header = header.replace(anchor, anchor + '  PrefChangeRegistrar portable_tab_search_pref_change_registrar_;\n', 1)
+    write_if_changed(path_h, path_h.read_text(encoding='utf-8'), header)
+
+    rel = 'chrome/browser/ui/views/frame/tab_strip_region_view.cc'
+    path, source = read_source(root, rel)
+    for include in (
+        '#include "chrome/browser/profiles/profile.h"\n',
+        '#include "chrome/common/pref_names.h"\n',
+        '#include "chrome/browser/ui/views/tabs/tab_strip_nudge_button.h"\n',
+    ):
+        if include not in source:
+            anchor = '#include "chrome/browser/ui/views/frame/tab_strip_region_view.h"\n'
+            if source.count(anchor) != 1:
+                raise RuntimeError(f'{rel}: main header include anchor missing')
+            source = source.replace(anchor, anchor + include, 1)
+    ctor_sig = 'TabStripRegionView::TabStripRegionView(std::unique_ptr<TabStrip> tab_strip)'
+    cs, ce = function_bounds(source, ctor_sig, f'{rel}: primary constructor')
+    ctor_body = source[cs:ce]
+    ctor_anchor = '  UpdateTabStripMargin();\n'
+    if 'PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER' not in ctor_body:
+        if ctor_body.count(ctor_anchor) != 1:
+            raise RuntimeError(f'{rel}: primary-constructor UpdateTabStripMargin anchor missing')
+        ctor_add = '''  // PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER
+  if (profile_) {
+    portable_tab_search_pref_change_registrar_.Init(profile_->GetPrefs());
+    portable_tab_search_pref_change_registrar_.Add(
+        prefs::kPortableTabSearchButtonVisible,
+        base::BindRepeating(
+            &TabStripRegionView::UpdatePortableTabSearchVisibility,
+            base::Unretained(this)));
+  }
+  UpdatePortableTabSearchVisibility();
+'''
+        ctor_body = ctor_body.replace(ctor_anchor, ctor_add + ctor_anchor, 1)
+        source = source[:cs] + ctor_body + source[ce:]
+
+    caption_anchor = 'if (render_tab_search_before_tab_strip_ && tab_search_container_ &&\n      tab_search_container_->GetLocalBounds().Intersects('
+    caption_replacement = 'if (render_tab_search_before_tab_strip_ && tab_search_container_ &&\n      HasActiveTabSearchContent() &&\n      tab_search_container_->GetLocalBounds().Intersects('
+    if caption_anchor in source:
+        source = source.replace(caption_anchor, caption_replacement, 1)
+    elif caption_replacement not in source:
+        raise RuntimeError(f'{rel}: tab-search caption hit-test anchor missing')
+    layout_anchor = '      tab_search_container_ && render_tab_search_before_tab_strip_;'
+    layout_replacement = '      tab_search_container_ && render_tab_search_before_tab_strip_;'
+    if layout_anchor in source:
+        source = source.replace(layout_anchor, layout_replacement, 1)
+    elif layout_replacement not in source:
+        raise RuntimeError(f'{rel}: tab-search layout visibility anchor missing')
+    manual_anchor = '''    if (product_specifications_button_) {
+      AdjustViewBoundsRect(product_specifications_button_, 0);
+    }
+    int product_specifications_button_width =
+        product_specifications_button_
+            ? product_specifications_button_->GetPreferredSize().width()
+            : 0;
+    AdjustViewBoundsRect(tab_search_container_,
+                         product_specifications_button_width);'''
+    manual_replacement = '''    if (product_specifications_button_ &&
+        product_specifications_button_->GetVisible()) {
+      AdjustViewBoundsRect(product_specifications_button_, 0);
+    }
+    int product_specifications_button_width =
+        product_specifications_button_ &&
+                product_specifications_button_->GetVisible()
+            ? product_specifications_button_->GetPreferredSize().width()
+            : 0;
+    if (HasActiveTabSearchContent()) {
+      AdjustViewBoundsRect(tab_search_container_,
+                           product_specifications_button_width);
+    } else {
+      tab_search_container_->SetBoundsRect(gfx::Rect());
+    }'''
+    if manual_anchor in source:
+        source = source.replace(manual_anchor, manual_replacement, 1)
+    elif manual_replacement not in source:
+        raise RuntimeError(f'{rel}: tab-search manual layout anchor missing')
+
+    loop_anchor = '''    if (child != tab_strip_container_ && child != reserved_grab_handle_space_ &&
+        child->GetVisible() &&'''
+    loop_replacement = '''    if (child != tab_strip_container_ && child != reserved_grab_handle_space_ &&
+        (child != tab_search_container_ || HasActiveTabSearchContent()) &&
+        child->GetVisible() &&'''
+    if loop_anchor in source:
+        source = source.replace(loop_anchor, loop_replacement, 1)
+    elif loop_replacement not in source:
+        raise RuntimeError(f'{rel}: generic tab-search hit-test loop anchor missing')
+
+    cb_marker = 'PORTABLE_TAB_SEARCH_VISIBILITY_CALLBACK'
+    if cb_marker not in source:
+        anchor = 'void TabStripRegionView::UpdateTabStripMargin() {\n'
+        callback = r'''bool TabStripRegionView::HasActiveTabSearchContent() {
+  if (!tab_search_container_) {
+    return false;
+  }
+  auto* search_button = tab_search_container_->tab_search_button();
+  auto* auto_tab_group_button = tab_search_container_->auto_tab_group_button();
+  auto* tab_declutter_button = tab_search_container_->tab_declutter_button();
+  return (search_button && search_button->GetVisible()) ||
+         (auto_tab_group_button && auto_tab_group_button->GetWidthFactor() > 0) ||
+         (tab_declutter_button && tab_declutter_button->GetWidthFactor() > 0);
+}
+
+void TabStripRegionView::UpdatePortableTabSearchVisibility() {
+  if (!tab_search_container_) {
+    return;
+  }
+  auto* search_button = tab_search_container_->tab_search_button();
+  if (!search_button) {
+    return;
+  }
+
+  const bool should_show =
+      !profile_ || profile_->GetPrefs()->GetBoolean(
+                       prefs::kPortableTabSearchButtonVisible);
+  if (search_button->GetVisible() == should_show) {
+    return;
+  }
+
+  // Keep the container alive: transient tab-organization buttons share it.
+  search_button->SetVisible(should_show);
+  UpdateTabStripMargin();
+  PreferredSizeChanged();
+  InvalidateLayout();
+}
+
+'''
+        if source.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: UpdateTabStripMargin definition anchor missing')
+        source = source.replace(anchor, '// ' + cb_marker + '\n' + callback + anchor, 1)
+
+    old_formula = '''    tab_strip_left_margin = tab_strip_left_margin.value() +
+                            GetLayoutConstant(TAB_STRIP_PADDING) +
+                            GetLayoutConstant(TAB_STRIP_PADDING) -
+                            TabStyle::Get()->GetBottomCornerRadius();'''
+    new_formula = '''    tab_strip_left_margin = tab_strip_left_margin.value() +
+                            GetLayoutConstant(TAB_STRIP_PADDING) -
+                            TabStyle::Get()->GetBottomCornerRadius();'''
+    if old_formula in source:
+        source = source.replace(old_formula, new_formula, 1)
+    elif new_formula not in source:
+        raise RuntimeError(f'{rel}: tab search left-margin formula not recognized')
+
+    margin_anchor = 'if (tab_search_container_ && render_tab_search_before_tab_strip_) {'
+    margin_replacement = '''const bool search_container_has_content = HasActiveTabSearchContent();
+  const bool product_button_visible =
+      product_specifications_button_ && product_specifications_button_->GetVisible();
+  if (render_tab_search_before_tab_strip_ &&
+      (search_container_has_content || product_button_visible)) {'''
+    if margin_anchor in source:
+        source = source.replace(margin_anchor, margin_replacement, 1)
+    elif margin_replacement not in source:
+        raise RuntimeError(f'{rel}: tab-search margin visibility anchor missing')
+    old_search_check = '    CHECK(tab_search_container_->GetProperty(views::kViewIgnoredByLayoutKey));'
+    new_search_check = '''    if (search_container_has_content) {
+      CHECK(tab_search_container_->GetProperty(views::kViewIgnoredByLayoutKey));
+    }'''
+    if old_search_check in source:
+        source = source.replace(old_search_check, new_search_check, 1)
+    elif new_search_check not in source:
+        raise RuntimeError(f'{rel}: tab-search ignored-by-layout check not recognized')
+
+    old_width = '''    int product_specifications_button_width =
+        product_specifications_button_
+            ? product_specifications_button_->GetPreferredSize().width()
+            : 0;
+    tab_strip_left_margin = tab_search_container_->GetPreferredSize().width() +
+                            product_specifications_button_width;'''
+    new_width = '''    const int product_specifications_button_width =
+        product_button_visible
+            ? product_specifications_button_->GetPreferredSize().width()
+            : 0;
+    const int search_container_width =
+        search_container_has_content ? tab_search_container_->GetPreferredSize().width()
+                                    : 0;
+    tab_strip_left_margin = search_container_width +
+                            product_specifications_button_width;'''
+    if old_width in source:
+        source = source.replace(old_width, new_width, 1)
+    elif new_width not in source:
+        raise RuntimeError(f'{rel}: tab-search visible-width calculation not recognized')
+
+    old_margin_setter = '''  if (tab_strip_left_margin.has_value() || tab_strip_right_margin.has_value()) {
+    tab_strip_container_->SetProperty(
+        views::kMarginsKey,
+        gfx::Insets::TLBR(0, tab_strip_left_margin.value_or(0), 0,
+                          tab_strip_right_margin.value_or(0)));
+  }'''
+    new_margin_setter = '''  tab_strip_container_->SetProperty(
+      views::kMarginsKey,
+      gfx::Insets::TLBR(0, tab_strip_left_margin.value_or(0), 0,
+                        tab_strip_right_margin.value_or(0)));'''
+    if old_margin_setter in source:
+        source = source.replace(old_margin_setter, new_margin_setter, 1)
+    elif new_margin_setter not in source:
+        raise RuntimeError(f'{rel}: tab-strip margin setter not recognized')
+    for required in ('PORTABLE_TAB_SEARCH_VISIBILITY_CALLBACK',
+                     'kPortableTabSearchButtonVisible',
+                     'HasActiveTabSearchContent()',
+                     '(child != tab_search_container_ || HasActiveTabSearchContent())',
+                     'tab_search_container_->tab_search_button()',
+                     'GetWidthFactor() > 0',
+                     'product_specifications_button_ && product_specifications_button_->GetVisible()'):
+        if required not in source:
+            raise RuntimeError(f'{rel}: tab-search visibility patch incomplete: {required}')
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel = 'chrome/browser/resources/settings/appearance_page/appearance_page.html'
+    path, source = read_source(root, rel)
+    html_marker = 'PORTABLE_TAB_SEARCH_BUTTON_VISIBILITY_TOGGLE'
+    if html_marker not in source:
+        anchor = '        <settings-toggle-button class="hr" id="showSavedTabGroups"\n'
+        toggle = '''        <!-- PORTABLE_TAB_SEARCH_BUTTON_VISIBILITY_TOGGLE -->
+        <settings-toggle-button class="hr" id="portableTabSearchButton"
+            pref="{{prefs.tab_search.portable_button_visible}}"
+            label="$i18n{portableShowTabSearchButton}">
+        </settings-toggle-button>
+'''
+        if source.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: Show Saved Tab Groups anchor missing')
+        source = source.replace(anchor, toggle + anchor, 1)
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel = 'chrome/app/settings_strings.grdp'
+    path, source = read_source(root, rel)
+    string_id = 'IDS_SETTINGS_PORTABLE_SHOW_TAB_SEARCH_BUTTON'
+    if string_id not in source:
+        closing = '</grit-part>'
+        message = '''  <message name="IDS_SETTINGS_PORTABLE_SHOW_TAB_SEARCH_BUTTON" desc="Label for showing the tab search button">
+    Показывать кнопку поиска вкладок
+  </message>
+'''
+        if source.count(closing) != 1:
+            raise RuntimeError(f'{rel}: grit-part closing tag missing or ambiguous')
+        source = source.replace(closing, message + closing, 1)
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel = 'chrome/browser/ui/webui/settings/settings_localized_strings_provider.cc'
+    path, source = read_source(root, rel)
+    mapping_key = 'portableShowTabSearchButton'
+    if mapping_key not in source:
+        anchor = '      {"showBookmarksBar", IDS_SETTINGS_SHOW_BOOKMARKS_BAR},\n'
+        if source.count(anchor) != 1:
+            raise RuntimeError(f'{rel}: showBookmarksBar localized mapping missing')
+        source = source.replace(anchor, anchor +
+            '      {"portableShowTabSearchButton", IDS_SETTINGS_PORTABLE_SHOW_TAB_SEARCH_BUTTON},\n', 1)
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
+
+    rel = 'chrome/browser/extensions/api/settings_private/prefs_util.cc'
+    path, source = read_source(root, rel)
+    include = '#include "chrome/common/pref_names.h"\n'
+    if include not in source:
+        anchor = '#include "chrome/browser/extensions/api/settings_private/prefs_util.h"\n'
+        if source.count(anchor) != 1:
+            match = re.search(r'(?m)^#include [^\n]+\n', source)
+            if not match: raise RuntimeError(f'{rel}: no include anchor')
+            source = source[:match.end()] + include + source[match.end():]
+        else:
+            source = source.replace(anchor, anchor + include, 1)
+    key_ref = '::prefs::kPortableTabSearchButtonVisible'
+    if key_ref not in source:
+        pattern = re.compile(
+            r'(?m)^(?P<indent>[ \t]*)\(\*s_allowlist\)\[::prefs::kTabSearchRightAligned\]\s*=\s*\n'
+            r'(?P=indent)[ \t]*settings_api::PrefType::kBoolean;'
+        )
+        matches = list(pattern.finditer(source))
+        if len(matches) != 1:
+            raise RuntimeError(f'{rel}: tab-search right-aligned boolean allowlist missing ({len(matches)})')
+        match = matches[0]
+        insertion = match.group(0) + (
+            '\n' + match.group('indent') + '(*s_allowlist)[::prefs::kPortableTabSearchButtonVisible] =\n' +
+            match.group('indent') + '    settings_api::PrefType::kBoolean;'
+        )
+        source = source[:match.start()] + insertion + source[match.end():]
+    write_if_changed(path, path.read_text(encoding='utf-8'), source)
 def main() -> int:
     try:
         if len(sys.argv) != 2:
@@ -1055,6 +1710,10 @@ def main() -> int:
         patch_background_and_autohide(root)
         patch_menu_item_view(root)
         patch_bookmark_folder_menu(root)
+        patch_browser_compact_refresh(root)
+        patch_compact_location_bar_alignment(root)
+        patch_bookmark_duplicate_drop(root)
+        patch_tab_search_button(root)
         print(
             "Applied portable bookmark appearance editor tab, WebUI save/load, "
             "hover-pill color, bookmark-bar reveal fix and folder-menu styling."
