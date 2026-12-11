@@ -1463,40 +1463,80 @@ def patch_tab_search_button(root: Path) -> None:
         source = source.replace(caption_anchor, caption_replacement, 1)
     elif caption_replacement not in source:
         raise RuntimeError(f'{rel}: tab-search caption hit-test anchor missing')
-    layout_anchor = '      tab_search_container_ && render_tab_search_before_tab_strip_;'
-    layout_replacement = '      tab_search_container_ && render_tab_search_before_tab_strip_;'
-    if layout_anchor in source:
-        source = source.replace(layout_anchor, layout_replacement, 1)
-    elif layout_replacement not in source:
-        raise RuntimeError(f'{rel}: tab-search layout visibility anchor missing')
-    manual_anchor = '''    if (product_specifications_button_) {
-      AdjustViewBoundsRect(product_specifications_button_, 0);
-    }
-    int product_specifications_button_width =
-        product_specifications_button_
-            ? product_specifications_button_->GetPreferredSize().width()
-            : 0;
-    AdjustViewBoundsRect(tab_search_container_,
-                         product_specifications_button_width);'''
-    manual_replacement = '''    if (product_specifications_button_ &&
-        product_specifications_button_->GetVisible()) {
-      AdjustViewBoundsRect(product_specifications_button_, 0);
-    }
-    int product_specifications_button_width =
-        product_specifications_button_ &&
-                product_specifications_button_->GetVisible()
-            ? product_specifications_button_->GetPreferredSize().width()
-            : 0;
-    if (HasActiveTabSearchContent()) {
-      AdjustViewBoundsRect(tab_search_container_,
-                           product_specifications_button_width);
-    } else {
-      tab_search_container_->SetBoundsRect(gfx::Rect());
-    }'''
-    if manual_anchor in source:
-        source = source.replace(manual_anchor, manual_replacement, 1)
-    elif manual_replacement not in source:
-        raise RuntimeError(f'{rel}: tab-search manual layout anchor missing')
+    layout_signature = 'void TabStripRegionView::Layout(PassKey)'
+    layout_start, layout_end = function_bounds(
+        source, layout_signature, f'{rel}: Layout')
+    layout_body = source[layout_start:layout_end]
+    layout_marker = 'PORTABLE_TAB_SEARCH_LAYOUT_VISIBILITY'
+    if layout_marker not in layout_body:
+        # Recognize the complete manual-positioning sequence in Layout(), but
+        # do not depend on Chromium's exact whitespace/line wrapping. The
+        # function scope prevents matching similarly named code elsewhere.
+        manual_layout_pattern = re.compile(
+            r'(?m)^(?P<indent>[ \t]*)if[ \t]*\([ \t]*product_specifications_button_[ \t]*\)[ \t]*\{'
+            r'\s*AdjustViewBoundsRect[ \t]*\([ \t]*product_specifications_button_[ \t]*,[ \t]*0[ \t]*\)[ \t]*;'
+            r'\s*\}\s*'
+            r'(?:const\s+)?int\s+product_specifications_button_width\s*=\s*'
+            r'product_specifications_button_\s*\?\s*'
+            r'product_specifications_button_->GetPreferredSize\s*\(\s*\)\s*'
+            r'\.\s*width\s*\(\s*\)\s*'
+            r':\s*0[ \t]*;\s*'
+            r'AdjustViewBoundsRect\s*\(\s*tab_search_container_\s*,\s*'
+            r'product_specifications_button_width[ \t]*\)[ \t]*;',
+            re.DOTALL,
+        )
+        manual_matches = list(manual_layout_pattern.finditer(layout_body))
+        if len(manual_matches) == 1:
+            match = manual_matches[0]
+            indent = match.group('indent')
+            manual_replacement = f'''{indent}// {layout_marker}
+{indent}if (product_specifications_button_ &&
+{indent}    product_specifications_button_->GetVisible()) {{
+{indent}  AdjustViewBoundsRect(product_specifications_button_, 0);
+{indent}}}
+{indent}int product_specifications_button_width =
+{indent}    product_specifications_button_ &&
+{indent}            product_specifications_button_->GetVisible()
+{indent}        ? product_specifications_button_->GetPreferredSize().width()
+{indent}        : 0;
+{indent}if (HasActiveTabSearchContent()) {{
+{indent}  AdjustViewBoundsRect(tab_search_container_,
+{indent}                       product_specifications_button_width);
+{indent}}} else {{
+{indent}  tab_search_container_->SetBoundsRect(gfx::Rect());
+{indent}}}'''
+            layout_body = (
+                layout_body[:match.start()] + manual_replacement +
+                layout_body[match.end():]
+            )
+        elif (
+            'if (HasActiveTabSearchContent())' in layout_body and
+            'tab_search_container_->SetBoundsRect(gfx::Rect());' in layout_body and
+            'product_specifications_button_->GetVisible()' in layout_body
+        ):
+            # Accept the previous unmarked replacement so reruns remain safe.
+            marker_pos = layout_body.index('if (HasActiveTabSearchContent())')
+            line_start = layout_body.rfind('\n', 0, marker_pos) + 1
+            indent = layout_body[line_start:marker_pos]
+            layout_body = (
+                layout_body[:line_start] + indent + '// ' + layout_marker + '\n' +
+                layout_body[line_start:]
+            )
+        else:
+            relevant_lines = [
+                f'{index}: {line}'
+                for index, line in enumerate(layout_body.splitlines(), 1)
+                if any(token in line for token in (
+                    'tab_search_container_', 'product_specifications_button_',
+                    'AdjustViewBoundsRect', 'product_specifications_button_width',
+                ))
+            ]
+            details = '\n'.join(relevant_lines[:40]) or '<no matching layout statements>'
+            raise RuntimeError(
+                f'{rel}: could not identify the tab-search manual-layout block in Layout(); '
+                f'found {len(manual_matches)} candidate blocks. Relevant lines:\n{details}'
+            )
+    source = source[:layout_start] + layout_body + source[layout_end:]
 
     loop_anchor = '''    if (child != tab_strip_container_ && child != reserved_grab_handle_space_ &&
         child->GetVisible() &&'''
@@ -1577,9 +1617,11 @@ void TabStripRegionView::UpdatePortableTabSearchVisibility() {
     new_search_check = '''    if (search_container_has_content) {
       CHECK(tab_search_container_->GetProperty(views::kViewIgnoredByLayoutKey));
     }'''
-    if old_search_check in source:
+    if new_search_check in source:
+        pass
+    elif old_search_check in source:
         source = source.replace(old_search_check, new_search_check, 1)
-    elif new_search_check not in source:
+    else:
         raise RuntimeError(f'{rel}: tab-search ignored-by-layout check not recognized')
 
     old_width = '''    int product_specifications_button_width =
@@ -1617,6 +1659,7 @@ void TabStripRegionView::UpdatePortableTabSearchVisibility() {
     elif new_margin_setter not in source:
         raise RuntimeError(f'{rel}: tab-strip margin setter not recognized')
     for required in ('PORTABLE_TAB_SEARCH_VISIBILITY_CALLBACK',
+                     'PORTABLE_TAB_SEARCH_LAYOUT_VISIBILITY',
                      'kPortableTabSearchButtonVisible',
                      'HasActiveTabSearchContent()',
                      '(child != tab_search_container_ || HasActiveTabSearchContent())',
