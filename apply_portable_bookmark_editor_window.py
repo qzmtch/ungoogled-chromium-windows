@@ -1440,12 +1440,23 @@ def patch_tab_search_button(root: Path) -> None:
     cs, ce = function_bounds(source, ctor_sig, f'{rel}: primary constructor')
     ctor_body = source[cs:ce]
     ctor_anchor = '  UpdateTabStripMargin();\n'
-    if 'PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER' not in ctor_body:
-        if ctor_body.count(ctor_anchor) != 1:
-            raise RuntimeError(f'{rel}: primary-constructor UpdateTabStripMargin anchor missing')
-        ctor_add = '''  // PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER
-  if (profile_) {
-    portable_tab_search_pref_change_registrar_.Init(profile_->GetPrefs());
+    observer_marker = 'PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER'
+    # `profile_` is intentionally `raw_ptr<const Profile>` in Chromium.
+    # PrefChangeRegistrar::Init() requires a mutable PrefService*, so obtain
+    # the service from the non-const BrowserWindowInterface already available
+    # in this constructor instead of casting away constness from `profile_`.
+    if not re.search(
+        r'\bBrowserWindowInterface\s*\*\s*browser\s*=\s*'
+        r'tab_strip->GetBrowserWindowInterface\(\)\s*;', ctor_body
+    ):
+        raise RuntimeError(
+            f'{rel}: mutable BrowserWindowInterface* browser constructor local not found; '
+            'cannot safely register the tab-search preference observer'
+        )
+    ctor_add = '''  // PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER
+  if (browser) {
+    portable_tab_search_pref_change_registrar_.Init(
+        browser->GetProfile()->GetPrefs());
     portable_tab_search_pref_change_registrar_.Add(
         prefs::kPortableTabSearchButtonVisible,
         base::BindRepeating(
@@ -1454,8 +1465,27 @@ def patch_tab_search_button(root: Path) -> None:
   }
   UpdatePortableTabSearchVisibility();
 '''
+    if observer_marker in ctor_body:
+        observer_pattern = re.compile(
+            r'(?m)^  // PORTABLE_TAB_SEARCH_VISIBILITY_OBSERVER\n'
+            r'.*?(?=^  UpdateTabStripMargin\(\);\n)',
+            re.DOTALL,
+        )
+        matches = list(observer_pattern.finditer(ctor_body))
+        if len(matches) != 1:
+            raise RuntimeError(
+                f'{rel}: expected one complete tab-search observer block before '
+                f'UpdateTabStripMargin(), found {len(matches)}'
+            )
+        match = matches[0]
+        ctor_body = (
+            ctor_body[:match.start()] + ctor_add + ctor_body[match.end():]
+        )
+    else:
+        if ctor_body.count(ctor_anchor) != 1:
+            raise RuntimeError(f'{rel}: primary-constructor UpdateTabStripMargin anchor missing')
         ctor_body = ctor_body.replace(ctor_anchor, ctor_add + ctor_anchor, 1)
-        source = source[:cs] + ctor_body + source[ce:]
+    source = source[:cs] + ctor_body + source[ce:]
 
     caption_anchor = 'if (render_tab_search_before_tab_strip_ && tab_search_container_ &&\n      tab_search_container_->GetLocalBounds().Intersects('
     caption_replacement = 'if (render_tab_search_before_tab_strip_ && tab_search_container_ &&\n      HasActiveTabSearchContent() &&\n      tab_search_container_->GetLocalBounds().Intersects('
