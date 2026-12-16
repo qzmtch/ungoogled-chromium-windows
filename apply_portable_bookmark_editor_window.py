@@ -788,34 +788,105 @@ def patch_bookmarks_webui(root: Path) -> None:
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
+def patch_javascript_bookmark_icon(root: Path) -> None:
+    rel = "chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc"
+    path, source = read_source(root, rel)
+    marker = "PORTABLE_UI_BOOKMARK_SCHEME_COLORS"
+    if marker not in source:
+        raise RuntimeError(f"{rel}: JavaScript bookmark icon marker is missing")
+    signature = "static constexpr gfx::PathElement kPortableJavascriptBookmarkPath[] = {"
+    matches = list(re.finditer(re.escape(signature), source))
+    if len(matches) != 1:
+        raise RuntimeError(f"{rel}: expected one JavaScript lettermark path, found {len(matches)}")
+    start = matches[0].start()
+    end = source.find("    };", matches[0].end())
+    if end < 0:
+        raise RuntimeError(f"{rel}: JavaScript lettermark path terminator is missing")
+    end += len("    };")
+    replacement = r'''static constexpr gfx::PathElement kPortableJavascriptBookmarkPath[] = {
+        gfx::CANVAS_DIMENSIONS, 24,
+        gfx::NEW_PATH, gfx::STROKE, 3.0f,
+        gfx::MOVE_TO, 2.8f, 5.0f,
+        gfx::LINE_TO, 10.2f, 5.0f,
+        gfx::MOVE_TO, 8.0f, 5.0f,
+        gfx::LINE_TO, 8.0f, 15.0f,
+        gfx::CUBIC_TO, 8.0f, 17.8f, 6.4f, 19.4f, 4.6f, 19.4f,
+        gfx::CUBIC_TO, 3.2f, 19.4f, 2.4f, 18.8f, 2.0f, 17.6f,
+        gfx::NEW_PATH, gfx::STROKE, 3.0f,
+        gfx::MOVE_TO, 21.0f, 7.0f,
+        gfx::CUBIC_TO, 19.5f, 5.1f, 17.7f, 4.5f, 15.8f, 4.5f,
+        gfx::CUBIC_TO, 13.3f, 4.5f, 12.0f, 5.9f, 12.0f, 8.0f,
+        gfx::CUBIC_TO, 12.0f, 9.9f, 13.5f, 11.0f, 16.0f, 11.9f,
+        gfx::LINE_TO, 17.6f, 12.5f,
+        gfx::CUBIC_TO, 20.0f, 13.3f, 21.2f, 14.5f, 21.2f, 16.5f,
+        gfx::CUBIC_TO, 21.2f, 19.0f, 19.2f, 20.5f, 16.3f, 20.5f,
+        gfx::CUBIC_TO, 14.1f, 20.5f, 12.5f, 19.5f, 11.5f, 17.7f,
+    };'''
+    if replacement not in source:
+        source = source[:start] + replacement + source[end:]
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
+
+
 def patch_background_and_autohide(root: Path) -> None:
     rel = "chrome/browser/ui/views/bookmarks/bookmark_bar_view.cc"
     path, source = read_source(root, rel)
     anchor = '#include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"\n'
     for include in (
+        '#include "base/functional/bind.h"\n',
+        '#include "ui/gfx/geometry/size_f.h"\n',
         '#include "ui/views/animation/ink_drop.h"\n',
         '#include "ui/views/animation/ink_drop_host.h"\n',
+        '#include "ui/views/animation/ink_drop_highlight.h"\n',
     ):
         source = ensure_include(source, include, anchor, f"{rel}: {include.strip()}")
     marker = "PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR"
+    replacement = (
+        "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
+        "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
+        "      ink_drop->SetCreateHighlightCallback(base::BindRepeating(\n"
+        "          [](views::View* host, SkColor hover_color) {\n"
+        "            auto highlight = std::make_unique<views::InkDropHighlight>(\n"
+        "                gfx::SizeF(host->size()),\n"
+        "                SkColorSetA(hover_color, SK_AlphaOPAQUE));\n"
+        "            highlight->set_visible_opacity(1.0f);\n"
+        "            return highlight;\n"
+        "          },\n"
+        "          button, custom_background));\n"
+        "    }"
+    )
     if marker not in source:
         pattern = re.compile(
             r'const int radius = read_appearance_int\(\s*'
             r'"portable\.appearance\.corner_radius",\s*3,\s*0,\s*12\);\s*'
             r'button->SetBackground\(views::CreateRoundedRectBackground\(custom_background, radius\)\);'
         )
-        replacement = (
-            "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
-            "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
-            "      ink_drop->SetBaseColor(custom_background);\n"
-            "    }"
-        )
         source, count = pattern.subn(replacement, source, count=1)
         if count != 1:
             raise RuntimeError(f"{rel}: could not replace rectangular background with hover-pill color")
+    else:
+        marker_start = source.find(marker)
+        marker_end = source.find("    }", source.find("if (auto* ink_drop", marker_start))
+        if marker_end < 0:
+            raise RuntimeError(f"{rel}: hover-pill marker block is incomplete")
+        current_block = source[marker_start:marker_end + 5]
+        if "SetCreateHighlightCallback" not in current_block:
+            if "SetBaseColor(custom_background)" not in current_block:
+                raise RuntimeError(f"{rel}: existing hover-pill block is unrecognized")
+            old_block = (
+                "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
+                "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
+                "      ink_drop->SetBaseColor(custom_background);\n"
+                "    }"
+            )
+            if old_block not in source:
+                raise RuntimeError(f"{rel}: legacy SetBaseColor hover block changed")
+            source = source.replace(old_block, replacement, 1)
+    marker_start = source.find(marker)
+    if "SetCreateHighlightCallback" not in source[marker_start:marker_start + 700]:
+        raise RuntimeError(f"{rel}: hover pill callback was not installed")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
-    restore_v7_bookmark_bar_autohide(root)
+    restore_event_monitor_bookmark_bar_autohide(root)
 
 
 def patch_menu_item_view(root: Path) -> None:
@@ -938,8 +1009,45 @@ def patch_bookmark_folder_menu(root: Path) -> None:
     ):
         source = ensure_include(source, include, main_include,
                                 f"{rel}: {include.strip()}")
-    marker = "PORTABLE_BOOKMARK_APPEARANCE_FOLDER_MENU_STYLE"
-    if marker not in source:
+
+    helper_marker = "PORTABLE_BOOKMARK_MENU_JS_ICON_HELPER"
+    if helper_marker not in source:
+        helper = r'''// PORTABLE_BOOKMARK_MENU_JS_ICON_HELPER
+ui::ImageModel GetPortableJavascriptBookmarkIcon() {
+  static constexpr gfx::PathElement kPortableJavascriptBookmarkPath[] = {
+      gfx::CANVAS_DIMENSIONS, 24,
+      gfx::NEW_PATH, gfx::STROKE, 3.0f,
+      gfx::MOVE_TO, 2.8f, 5.0f,
+      gfx::LINE_TO, 10.2f, 5.0f,
+      gfx::MOVE_TO, 8.0f, 5.0f,
+      gfx::LINE_TO, 8.0f, 15.0f,
+      gfx::CUBIC_TO, 8.0f, 17.8f, 6.4f, 19.4f, 4.6f, 19.4f,
+      gfx::CUBIC_TO, 3.2f, 19.4f, 2.4f, 18.8f, 2.0f, 17.6f,
+      gfx::NEW_PATH, gfx::STROKE, 3.0f,
+      gfx::MOVE_TO, 21.0f, 7.0f,
+      gfx::CUBIC_TO, 19.5f, 5.1f, 17.7f, 4.5f, 15.8f, 4.5f,
+      gfx::CUBIC_TO, 13.3f, 4.5f, 12.0f, 5.9f, 12.0f, 8.0f,
+      gfx::CUBIC_TO, 12.0f, 9.9f, 13.5f, 11.0f, 16.0f, 11.9f,
+      gfx::LINE_TO, 17.6f, 12.5f,
+      gfx::CUBIC_TO, 20.0f, 13.3f, 21.2f, 14.5f, 21.2f, 16.5f,
+      gfx::CUBIC_TO, 21.2f, 19.0f, 19.2f, 20.5f, 16.3f, 20.5f,
+      gfx::CUBIC_TO, 14.1f, 20.5f, 12.5f, 19.5f, 11.5f, 17.7f,
+  };
+  static const gfx::VectorIconRep kPortableJavascriptBookmarkReps[] = {
+      {kPortableJavascriptBookmarkPath},
+  };
+  static constexpr gfx::VectorIcon kPortableJavascriptBookmarkIcon(
+      kPortableJavascriptBookmarkReps, 1, "portable_javascript_bookmark_menu");
+  return ui::ImageModel::FromVectorIcon(
+      kPortableJavascriptBookmarkIcon, SkColorSetRGB(80, 180, 255), 16);
+}
+'''
+        anchor = 'namespace {\n'
+        source = replace_once(source, anchor, anchor + helper + "\n",
+                              f"{rel}: JavaScript bookmark icon helper")
+
+    style_marker = "PORTABLE_BOOKMARK_APPEARANCE_FOLDER_MENU_STYLE"
+    if style_marker not in source:
         anchor = '''  child_menu_item->GetViewAccessibility().SetDescription(
       url_formatter::FormatUrl(
           node->url(), url_formatter::kFormatUrlOmitDefaults,
@@ -981,31 +1089,7 @@ def patch_bookmark_folder_menu(root: Path) -> None:
       }
     }
     if (!custom_icon_set && node->url().SchemeIs("javascript")) {
-      static constexpr gfx::PathElement kPortableJavascriptBookmarkPath[] = {
-          gfx::CANVAS_DIMENSIONS, 24,
-          gfx::NEW_PATH, gfx::STROKE, 2.0f,
-          gfx::MOVE_TO, 3.0f, 4.0f,
-          gfx::LINE_TO, 10.5f, 4.0f,
-          gfx::MOVE_TO, 8.5f, 4.0f,
-          gfx::LINE_TO, 8.5f, 16.0f,
-          gfx::CUBIC_TO, 8.5f, 19.0f, 6.6f, 21.0f, 4.4f, 21.0f,
-          gfx::CUBIC_TO, 2.7f, 21.0f, 1.6f, 20.0f, 1.0f, 18.2f,
-          gfx::NEW_PATH, gfx::STROKE, 2.0f,
-          gfx::MOVE_TO, 22.5f, 7.0f,
-          gfx::CUBIC_TO, 21.5f, 5.0f, 19.5f, 4.0f, 16.8f, 4.0f,
-          gfx::CUBIC_TO, 14.0f, 4.0f, 12.2f, 5.5f, 12.2f, 8.0f,
-          gfx::CUBIC_TO, 12.2f, 10.5f, 14.3f, 11.7f, 17.1f, 12.7f,
-          gfx::CUBIC_TO, 19.9f, 13.7f, 22.0f, 15.0f, 22.0f, 17.5f,
-          gfx::CUBIC_TO, 22.0f, 20.0f, 19.8f, 21.5f, 16.7f, 21.5f,
-          gfx::CUBIC_TO, 14.2f, 21.5f, 12.0f, 20.5f, 10.8f, 18.7f,
-      };
-      static const gfx::VectorIconRep kPortableJavascriptBookmarkReps[] = {
-          {kPortableJavascriptBookmarkPath},
-      };
-      static constexpr gfx::VectorIcon kPortableJavascriptBookmarkIcon(
-          kPortableJavascriptBookmarkReps, 1, "portable_javascript_bookmark_menu");
-      child_menu_item->SetIcon(ui::ImageModel::FromVectorIcon(
-          kPortableJavascriptBookmarkIcon, SkColorSetRGB(80, 180, 255), 16));
+      child_menu_item->SetIcon(GetPortableJavascriptBookmarkIcon());
     }
   }
   const std::string color_value = read_meta("portable.appearance.text_color");
@@ -1030,57 +1114,85 @@ def patch_bookmark_folder_menu(root: Path) -> None:
 '''
         source = replace_once(source, anchor, anchor + style_code,
                               f"{rel}: per-bookmark folder menu styling")
+
+    # Favicon resolution is asynchronous. Preserve the JS/custom icon when that
+    # callback arrives instead of replacing it with Chromium's standard favicon.
+    favicon_sig = 'void BookmarkMenuDelegate::BookmarkNodeFaviconChanged(\n    const BookmarkNode* node) {'
+    fs, fe = function_bounds(source, favicon_sig, f"{rel}: BookmarkNodeFaviconChanged")
+    favicon_body = r'''void BookmarkMenuDelegate::BookmarkNodeFaviconChanged(
+    const BookmarkNode* node) {
+  auto menu_pair = node_to_menu_map_.find(BookmarkFolderOrURL(node));
+  if (menu_pair == node_to_menu_map_.end()) {
+    return;
+  }
+  if (!node->is_url()) {
+    return;
+  }
+  std::string show_icon;
+  node->GetMetaInfo("portable.appearance.show_icon", &show_icon);
+  if (show_icon == "0") {
+    menu_pair->second->SetIcon(ui::ImageModel());
+    return;
+  }
+  std::string icon_name;
+  node->GetMetaInfo("portable.appearance.icon_file", &icon_name);
+  const std::string expected_name = base::NumberToString(node->id()) + ".png";
+  if (icon_name == expected_name) {
+    const base::FilePath icon_path = profile_->GetPath().DirName()
+        .AppendASCII("BookmarkIcons").AppendASCII(expected_name);
+    const auto icon_size = base::GetFileSize(icon_path);
+    std::string png_data;
+    if (icon_size && *icon_size >= 24 && *icon_size <= 2 * 1024 * 1024 &&
+        base::ReadFileToString(icon_path, &png_data) && png_data.size() >= 24 &&
+        static_cast<unsigned char>(png_data[0]) == 0x89 &&
+        png_data.substr(1, 3) == "PNG" && png_data.substr(12, 4) == "IHDR") {
+      gfx::Image custom_icon = gfx::Image::CreateFrom1xPNGBytes(
+          base::span<const uint8_t>(
+              reinterpret_cast<const uint8_t*>(png_data.data()), png_data.size()));
+      if (!custom_icon.IsEmpty()) {
+        menu_pair->second->SetIcon(ui::ImageModel::FromImage(custom_icon));
+        return;
+      }
+    }
+  }
+  if (node->url().SchemeIs("javascript")) {
+    menu_pair->second->SetIcon(GetPortableJavascriptBookmarkIcon());
+    return;
+  }
+  menu_pair->second->SetIcon(GetFaviconForNode(
+      GetBookmarkMergedSurfaceService()->bookmark_model(), node));
+}'''
+    source = source[:fs] + favicon_body + source[fe:]
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 
-
-def restore_v7_bookmark_bar_autohide(root: Path) -> None:
-    """Restore the V7 native-window pre-target mouse handler, with the hidden-state guard fixed."""
+def restore_event_monitor_bookmark_bar_autohide(root: Path) -> None:
+    # Keep the window-wide EventMonitor and let it reveal an already-hidden bar.
     rel_h = "chrome/browser/ui/views/frame/browser_view.h"
     path_h, header = read_source(root, rel_h)
-    header = header.replace('#include "ui/events/event_observer.h"\n', '')
-    header = header.replace('#include "ui/views/event_monitor.h"\n', '')
-    for include in ('#include "ui/events/event_handler.h"\n', '#include "ui/events/event.h"\n'):
-        if include not in header:
-            anchor = '#include "ui/views/window/client_view.h"\n'
-            if header.count(anchor) != 1:
-                raise RuntimeError(f"{rel_h}: client_view include anchor missing")
-            header = header.replace(anchor, include + anchor, 1)
-    header = header.replace('                    public ui::EventObserver,\n', '')
-    # ui::EventHandler is already inherited through views::ClientView -> views::View.
-    # A direct base here is ambiguous and is intentionally not added.
-    header = header.replace('                    public ui::EventHandler,\n', '')
-    header = header.replace('  void OnEvent(const ui::Event& event) override;\n', '')
-    if 'void OnMouseEvent(ui::MouseEvent* event) override;' not in header:
-        anchor = '  void BookmarkBarStateChanged(\n      BookmarkBar::AnimateChangeType change_type) override;\n'
-        if header.count(anchor) != 1:
-            raise RuntimeError(f"{rel_h}: BookmarkBarStateChanged declaration anchor missing")
-        header = header.replace(anchor, anchor + '  void OnMouseEvent(ui::MouseEvent* event) override;\n', 1)
-    if 'class EventTarget;' not in header:
-        ns = re.search(r'namespace ui \{\n', header)
-        if not ns:
-            raise RuntimeError(f"{rel_h}: ui namespace forward declaration missing")
-        header = header[:ns.end()] + 'class EventTarget;\n' + header[ns.end():]
-    header = header.replace('  std::unique_ptr<views::EventMonitor> portable_bookmark_bar_event_monitor_;\n', '')
-    if 'raw_ptr<ui::EventTarget> portable_bookmark_bar_event_target_' not in header:
-        anchor = '  bool portable_bookmark_bar_revealed_ = false;\n'
-        if header.count(anchor) != 1:
-            raise RuntimeError(f"{rel_h}: bookmark-bar reveal state anchor missing")
-        header = header.replace(anchor, anchor +
-            '  raw_ptr<ui::EventTarget> portable_bookmark_bar_event_target_ = nullptr;\n', 1)
-    if 'OnEvent(const ui::Event& event)' in header or 'EventMonitor' in header:
-        raise RuntimeError(f"{rel_h}: EventMonitor declarations remain")
-    write_if_changed(path_h, path_h.read_text(encoding='utf-8'), header)
+    required_header = (
+        '#include "ui/events/event_observer.h"',
+        '#include "ui/views/event_monitor.h"',
+        "public ui::EventObserver,",
+        "void OnEvent(const ui::Event& event) override;",
+        "std::unique_ptr<views::EventMonitor> portable_bookmark_bar_event_monitor_",
+    )
+    missing = [item for item in required_header if item not in header]
+    if missing:
+        raise RuntimeError(
+            f"{rel_h}: runtime EventMonitor declarations are missing: {', '.join(missing)}"
+        )
+    if "portable_bookmark_bar_event_target_" in header:
+        raise RuntimeError(f"{rel_h}: obsolete native EventTarget member remains")
+    write_if_changed(path_h, path_h.read_text(encoding="utf-8"), header)
 
     rel = "chrome/browser/ui/views/frame/browser_view.cc"
     path, source = read_source(root, rel)
-    source = source.replace('#include "ui/events/event_observer.h"\n', '')
-    source = source.replace('#include "ui/views/event_monitor.h"\n', '')
     for include in (
         '#include "components/bookmarks/common/bookmark_pref_names.h"\n',
         '#include "components/prefs/pref_service.h"\n',
         '#include "ui/events/event.h"\n',
-        '#include "ui/events/event_target.h"\n',
+        '#include "ui/views/event_monitor.h"\n',
     ):
         if include not in source:
             anchor = '#include "chrome/browser/profiles/profile.h"\n'
@@ -1088,75 +1200,13 @@ def restore_v7_bookmark_bar_autohide(root: Path) -> None:
                 raise RuntimeError(f"{rel}: profile include anchor missing")
             source = source.replace(anchor, anchor + include, 1)
 
-    on_event_sig = 'void BrowserView::OnEvent(const ui::Event& event) {'
-    if on_event_sig in source:
-        os, oe = function_bounds(source, on_event_sig, f"{rel}: obsolete EventMonitor callback")
-        source = source[:os] + source[oe:]
-    # The EventMonitor creation/reset blocks are removed below, after the
-    # callback body has been deleted. At this point only reject a surviving
-    # OnEvent implementation; the member references are intentionally cleaned
-    # up in AddedToWidget()/RemovedFromWidget() next.
-    if 'OnEvent(const ui::Event& event)' in source:
-        raise RuntimeError(f"{rel}: EventMonitor callback remains after restoration")
-
-    on_mouse_sig = 'void BrowserView::OnMouseEvent(ui::MouseEvent* event) {'
-    if on_mouse_sig not in source:
-        on_mouse = r'''void BrowserView::OnMouseEvent(ui::MouseEvent* event) {
-  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_MOUSE_EVENT
-  if (!event || (event->type() != ui::ET_MOUSE_MOVED &&
-                 event->type() != ui::ET_MOUSE_ENTERED)) {
-    return;
-  }
-  if (!browser_ || !bookmark_bar_view_ ||
-      !browser_->GetProfile()->GetPrefs()->GetBoolean(
-          bookmarks::prefs::kPortableBookmarkBarAutoHide) ||
-      !browser_->GetProfile()->GetPrefs()->GetBoolean(
-          bookmarks::prefs::kShowBookmarkBar) || !event->target()) {
-    return;
-  }
-
-  const gfx::Point screen_point =
-      event->target()->GetScreenLocation(*event);
-  bool should_reveal = portable_bookmark_bar_revealed_;
-  LocationBarView* location_bar = GetLocationBarView();
-  if (!should_reveal && location_bar &&
-      location_bar->GetBoundsInScreen().Contains(screen_point)) {
-    should_reveal = true;
-  } else if (should_reveal &&
-             screen_point.y() > bookmark_bar_view_->GetBoundsInScreen().bottom()) {
-    should_reveal = false;
-  }
-
-  if (should_reveal == portable_bookmark_bar_revealed_) {
-    return;
-  }
-  portable_bookmark_bar_revealed_ = should_reveal;
-  bookmark_bar_view_->SetBookmarkBarState(
-      should_reveal ? BookmarkBar::SHOW : BookmarkBar::HIDDEN,
-      BookmarkBar::ANIMATE_STATE_CHANGE);
-  InvalidateLayout();
-}
-
-'''
-        anchor = 'void BrowserView::AddedToWidget() {\n'
-        if source.count(anchor) != 1:
-            raise RuntimeError(f"{rel}: AddedToWidget anchor missing for V7 mouse handler")
-        source = source.replace(anchor, on_mouse + anchor, 1)
-    else:
-        os, oe = function_bounds(source, on_mouse_sig, f"{rel}: V7 OnMouseEvent")
-        body = source[os:oe]
-        old_guard = 'bookmark_bar_state() != BookmarkBar::SHOW'
-        new_guard = '!browser_->GetProfile()->GetPrefs()->GetBoolean(\n          bookmarks::prefs::kShowBookmarkBar)'
-        if old_guard in body:
-            body = body.replace(old_guard, new_guard, 1)
-        elif 'bookmarks::prefs::kShowBookmarkBar' not in body:
-            raise RuntimeError(f"{rel}: V7 OnMouseEvent visibility guard is not recognized")
-        source = source[:os] + body + source[oe:]
-
+    # Keep the setting's callback independent from the current visual state.
+    # The user preference, rather than bookmark_bar_state(), is authoritative.
     pref_sig = 'void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {'
-    if pref_sig in source:
-        ps, pe = function_bounds(source, pref_sig, f"{rel}: auto-hide pref callback")
-        pref_body = r'''void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
+    if pref_sig not in source:
+        raise RuntimeError(f"{rel}: auto-hide preference callback is missing")
+    ps, pe = function_bounds(source, pref_sig, f"{rel}: auto-hide preference callback")
+    pref_body = r'''void BrowserView::OnPortableBookmarkBarAutoHidePrefChanged() {
   if (!browser_ || !bookmark_bar_view_) {
     return;
   }
@@ -1175,70 +1225,93 @@ def restore_v7_bookmark_bar_autohide(root: Path) -> None:
   PreferredSizeChanged();
   InvalidateLayout();
 }'''
-        source = source[:ps] + pref_body + source[pe:]
+    source = source[:ps] + pref_body + source[pe:]
+
+    event_sig = 'void BrowserView::OnEvent(const ui::Event& event) {'
+    if event_sig not in source:
+        raise RuntimeError(f"{rel}: EventMonitor OnEvent callback is missing")
+    es, ee = function_bounds(source, event_sig, f"{rel}: EventMonitor callback")
+    event_body = r'''void BrowserView::OnEvent(const ui::Event& event) {
+  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_EVENT_MONITOR
+  if (!event.IsMouseEvent() ||
+      (event.type() != ui::EventType::kMouseMoved &&
+       event.type() != ui::EventType::kMouseEntered &&
+       event.type() != ui::EventType::kMouseExited)) {
+    return;
+  }
+  if (!browser_ || !bookmark_bar_view_ ||
+      !portable_bookmark_bar_event_monitor_) {
+    return;
+  }
+  PrefService* prefs = browser_->GetProfile()->GetPrefs();
+  const bool show_bookmarks_bar =
+      prefs->GetBoolean(bookmarks::prefs::kShowBookmarkBar);
+  const bool auto_hide =
+      prefs->GetBoolean(bookmarks::prefs::kPortableBookmarkBarAutoHide);
+  if (!show_bookmarks_bar) {
+    portable_bookmark_bar_revealed_ = false;
+    bookmark_bar_view_->SetBookmarkBarState(
+        BookmarkBar::HIDDEN, BookmarkBar::DONT_ANIMATE_STATE_CHANGE);
+    InvalidateLayout();
+    return;
+  }
+  if (!auto_hide) {
+    return;
+  }
+
+  const gfx::Point screen_point =
+      portable_bookmark_bar_event_monitor_->GetLastMouseLocation();
+  LocationBarView* location_bar = GetLocationBarView();
+  if (!location_bar) {
+    return;
+  }
+  const gfx::Rect location_bounds = location_bar->GetBoundsInScreen();
+  const gfx::Rect bookmark_bounds = bookmark_bar_view_->GetBoundsInScreen();
+  const bool pointer_in_location = location_bounds.Contains(screen_point);
+  const bool pointer_in_bookmarks = bookmark_bar_view_->GetVisible() &&
+                                    bookmark_bounds.Contains(screen_point);
+  const int transition_bottom =
+      bookmark_bar_view_->GetVisible()
+          ? std::max(bookmark_bounds.bottom(), location_bounds.bottom() + 56)
+          : location_bounds.bottom() + 56;
+  const bool pointer_in_transition =
+      GetBoundsInScreen().Contains(screen_point) &&
+      screen_point.y() >= location_bounds.bottom() &&
+      screen_point.y() <= transition_bottom;
+  const bool should_reveal =
+      pointer_in_location ||
+      (portable_bookmark_bar_revealed_ &&
+       (pointer_in_bookmarks || pointer_in_transition));
+  if (should_reveal == portable_bookmark_bar_revealed_) {
+    return;
+  }
+  portable_bookmark_bar_revealed_ = should_reveal;
+  bookmark_bar_view_->SetBookmarkBarState(
+      should_reveal ? BookmarkBar::SHOW : BookmarkBar::HIDDEN,
+      BookmarkBar::ANIMATE_STATE_CHANGE);
+  InvalidateLayout();
+}'''
+    source = source[:es] + event_body + source[ee:]
 
     added_sig = 'void BrowserView::AddedToWidget() {'
     as_, ae = function_bounds(source, added_sig, f"{rel}: AddedToWidget")
     added = source[as_:ae]
-    reg_marker = 'PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER'
-    if reg_marker not in added:
-        init_anchor = '  InitializePortableCompactUiPref();\n'
-        if added.count(init_anchor) != 1:
-            raise RuntimeError(f"{rel}: InitializePortableCompactUiPref anchor not found once")
-        reg = r'''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_REGISTER
-  if (!portable_bookmark_bar_event_target_ && GetWidget() &&
-      GetWidget()->GetNativeView()) {
-    portable_bookmark_bar_event_target_ = GetWidget()->GetNativeView();
-    portable_bookmark_bar_event_target_->AddPreTargetHandler(this);
-  }
-'''
-        added = added.replace(init_anchor, init_anchor + reg, 1)
-        source = source[:as_] + added + source[ae:]
-
-    # The runtime processor created a Views EventMonitor in AddedToWidget().
-    # Remove that exact block so the native-window pre-target handler is the
-    # only active auto-hide event source.
-    as_, ae = function_bounds(source, added_sig, f"{rel}: AddedToWidget EventMonitor cleanup")
-    added = source[as_:ae]
-    monitor_pattern = re.compile(
-        r"(?ms)^  if \(!portable_bookmark_bar_event_monitor_ && GetWidget\(\) &&\n"
-        r"      GetWidget\(\)->GetNativeWindow\(\)\) \{\n"
-        r".*?^  \}\n"
-    )
-    monitor_matches = list(monitor_pattern.finditer(added))
-    if len(monitor_matches) == 1:
-        added = monitor_pattern.sub("", added, count=1)
-        source = source[:as_] + added + source[ae:]
-    elif len(monitor_matches) != 0:
-        raise RuntimeError(f"{rel}: ambiguous EventMonitor creation block in AddedToWidget")
-
+    if added.count('views::EventMonitor::CreateWindowMonitor(') != 1:
+        raise RuntimeError(f"{rel}: expected one window-wide EventMonitor registration")
+    if 'ui::EventType::kMouseExited' not in added:
+        raise RuntimeError(f"{rel}: EventMonitor does not subscribe to mouse-exit events")
     removed_sig = 'void BrowserView::RemovedFromWidget() {'
     rs, re_ = function_bounds(source, removed_sig, f"{rel}: RemovedFromWidget")
     removed = source[rs:re_]
-    removed = removed.replace('  portable_bookmark_bar_event_monitor_.reset();\n', '')
-    unregister_marker = 'PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER'
-    if unregister_marker not in removed:
-        unregister = r'''  // PORTABLE_BOOKMARK_BAR_AUTOHIDE_UNREGISTER
-  if (portable_bookmark_bar_event_target_) {
-    portable_bookmark_bar_event_target_->RemovePreTargetHandler(this);
-    portable_bookmark_bar_event_target_ = nullptr;
-  }
-'''
-        removed = removed.replace(removed_sig + '\n', removed_sig + '\n' + unregister, 1)
-        source = source[:rs] + removed + source[re_:]
-
-    on_event_sig = 'void BrowserView::OnEvent(const ui::Event& event) {'
-    if on_event_sig in source:
-        raise RuntimeError(f"{rel}: EventMonitor callback remains after migration")
-    if 'CreateWindowMonitor(' in source or 'CreateApplicationMonitor(' in source or 'EventMonitor' in source:
-        raise RuntimeError(f"{rel}: EventMonitor code still remains")
-    if source.count('PORTABLE_BOOKMARK_BAR_AUTOHIDE_MOUSE_EVENT') != 1:
-        raise RuntimeError(f"{rel}: expected exactly one V7 mouse-event marker")
-    mouse_start, mouse_end = function_bounds(source, on_mouse_sig, f"{rel}: restored mouse handler")
-    if 'bookmarks::prefs::kShowBookmarkBar' not in source[mouse_start:mouse_end]:
-        raise RuntimeError(f"{rel}: restored mouse handler still lacks normal show-pref guard")
-    write_if_changed(path, path.read_text(encoding='utf-8'), source)
-
+    if 'portable_bookmark_bar_event_monitor_.reset();' not in removed:
+        raise RuntimeError(f"{rel}: EventMonitor is not reset when BrowserView is removed")
+    if 'portable_bookmark_bar_event_target_' in source or 'AddPreTargetHandler(this)' in source:
+        raise RuntimeError(f"{rel}: obsolete native EventTarget handler remains")
+    if 'bookmark_bar_state() != BookmarkBar::SHOW' in event_body:
+        raise RuntimeError(f"{rel}: hidden-state guard remains in EventMonitor callback")
+    if event_body.count('bookmarks::prefs::kShowBookmarkBar') != 1:
+        raise RuntimeError(f"{rel}: EventMonitor does not check the show-bookmarks preference")
+    write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
 def patch_browser_compact_refresh(root: Path) -> None:
     rel = 'chrome/browser/ui/views/frame/browser_view.cc'
@@ -1380,6 +1453,7 @@ def patch_bookmark_duplicate_drop(root: Path) -> None:
 
 
 def patch_tab_search_button(root: Path) -> None:
+    """Legacy experiment; deliberately not called from main()."""
     pref = 'kPortableTabSearchButtonVisible'
     rel = 'chrome/common/pref_names.h'
     path, source = read_source(root, rel)
@@ -1781,15 +1855,17 @@ def main() -> int:
         add_message_handler(root)
         patch_bookmarks_webui(root)
         patch_background_and_autohide(root)
+        patch_javascript_bookmark_icon(root)
         patch_menu_item_view(root)
         patch_bookmark_folder_menu(root)
         patch_browser_compact_refresh(root)
         patch_compact_location_bar_alignment(root)
         patch_bookmark_duplicate_drop(root)
-        patch_tab_search_button(root)
         print(
             "Applied portable bookmark appearance editor tab, WebUI save/load, "
-            "hover-pill color, bookmark-bar reveal fix and folder-menu styling."
+            "working hover-pill color, window-wide bookmark-bar auto-hide, "
+            "improved JS bookmark icons and folder-menu favicon updates. "
+            "The experimental Tab Search layout override is disabled; Chromium defaults remain."
         )
         return 0
     except Exception as exc:
