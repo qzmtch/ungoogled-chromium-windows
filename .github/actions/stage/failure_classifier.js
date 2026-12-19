@@ -16,6 +16,7 @@ const POSTPROCESSOR_FILES = [
   'fix_portable_ui_compiler.py',
   'apply_portable_bookmark_appearance.py',
   'apply_portable_bookmark_editor_window.py',
+  'apply_portable_bookmark_manager_page.py',
 ];
 // Keep a small fallback for Chromium sources with historical portable edits.
 // New source ownership is discovered from the post-processors above and the
