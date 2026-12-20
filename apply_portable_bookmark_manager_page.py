@@ -381,8 +381,8 @@ void BookmarksMessageHandler::HandleGetPortableBookmarkTree(
     result.Set("url", node->is_url() ? node->url().spec() : std::string());
     result.Set("isFolder", node->is_folder());
     base::Value::List children;
-    for (const bookmarks::BookmarkNode* child : node->children()) {
-      children.Append(self(self, child));
+    for (const auto& child : node->children()) {
+      children.Append(self(self, child.get()));
     }
     result.Set("children", std::move(children));
     return result;
@@ -391,8 +391,8 @@ void BookmarksMessageHandler::HandleGetPortableBookmarkTree(
   auto serialize_root = [&serialize_node](const bookmarks::BookmarkNode* root) {
     base::Value::List children;
     if (root) {
-      for (const bookmarks::BookmarkNode* child : root->children()) {
-        children.Append(serialize_node(serialize_node, child));
+      for (const auto& child : root->children()) {
+        children.Append(serialize_node(serialize_node, child.get()));
       }
     }
     return children;
