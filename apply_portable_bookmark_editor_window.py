@@ -160,7 +160,7 @@ def patch_background_and_autohide(root: Path) -> None:
         "          [](views::View* host, SkColor hover_color) {\n"
         "            auto highlight = std::make_unique<views::InkDropHighlight>(\n"
         "                gfx::SizeF(host->size()),\n"
-        "                SkColorSetA(hover_color, SK_AlphaOPAQUE));\n"
+        "                SkColorSetA(hover_color, 0x4D));\n"
         "            highlight->set_visible_opacity(1.0f);\n"
         "            return highlight;\n"
         "          },\n"
@@ -194,9 +194,17 @@ def patch_background_and_autohide(root: Path) -> None:
             if old_block not in source:
                 raise RuntimeError(f"{rel}: legacy SetBaseColor hover block changed")
             source = source.replace(old_block, replacement, 1)
+    # Convert the previous opaque highlight when this processor is rerun over
+    # an already transformed source tree.
+    opaque_alpha = "SkColorSetA(hover_color, SK_AlphaOPAQUE)"
+    if opaque_alpha in source:
+        source = source.replace(opaque_alpha, "SkColorSetA(hover_color, 0x4D)", 1)
     marker_start = source.find(marker)
-    if "SetCreateHighlightCallback" not in source[marker_start:marker_start + 700]:
+    marker_block = source[marker_start:marker_start + 700]
+    if "SetCreateHighlightCallback" not in marker_block:
         raise RuntimeError(f"{rel}: hover pill callback was not installed")
+    if "SkColorSetA(hover_color, 0x4D)" not in marker_block:
+        raise RuntimeError(f"{rel}: hover pill is not using the readable translucent fill")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
     restore_event_monitor_bookmark_bar_autohide(root)
