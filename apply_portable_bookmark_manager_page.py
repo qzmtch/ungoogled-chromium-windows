@@ -543,7 +543,7 @@ def patch_bookmarks_webui(root: Path) -> None:
       const workspace = document.createElement('main');
       workspace.style.cssText = 'display:flex;flex:1;min-height:0;min-width:0;';
       const sidebar = document.createElement('aside');
-      sidebar.style.cssText = 'box-sizing:border-box;display:flex;flex-direction:column;flex:0 0 285px;min-width:220px;max-width:34vw;min-height:0;border-right:1px solid var(--cr-separator-color,#dadce0);background:var(--cr-secondary-background-color,#f8f9fa);';
+      sidebar.style.cssText = 'box-sizing:border-box;display:flex;flex-direction:column;flex:0 0 285px;min-width:220px;max-width:34vw;min-height:0;border-right:1px solid var(--cr-separator-color,#dadce0);background:color-mix(in srgb,var(--cr-card-background-color,#fff) 92%,var(--cr-primary-text-color,#202124) 8%);';
       const sidebarHeading = document.createElement('div');
       sidebarHeading.textContent = 'Панель закладок';
       sidebarHeading.style.cssText = 'flex:none;padding:13px 14px 9px;font-weight:600;';
@@ -700,23 +700,56 @@ def patch_bookmarks_webui(root: Path) -> None:
           dirty = false;
           editorContent.replaceChildren();
           const itemHeader = document.createElement('div');
-          itemHeader.style.cssText = 'display:flex;flex-direction:column;gap:3px;margin:0 0 12px;';
+          itemHeader.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin:0 0 14px;padding:12px 14px;border:1px solid var(--cr-separator-color,#dadce0);border-radius:8px;background:color-mix(in srgb,var(--cr-card-background-color,#fff) 96%,var(--cr-primary-text-color,#202124) 4%);';
+          const titleCaption = document.createElement('div');
+          titleCaption.textContent = 'НАЗВАНИЕ';
+          titleCaption.style.cssText = 'font-size:10px;font-weight:600;letter-spacing:.06em;color:var(--cr-secondary-text-color,#5f6368);';
           const itemTitle = document.createElement('div');
           itemTitle.textContent = data.title || 'Без названия';
-          itemTitle.style.cssText = 'font-size:17px;font-weight:600;overflow-wrap:anywhere;';
-          const itemDescription = document.createElement('div');
-          itemDescription.textContent = node.isFolder ? 'Папка панели закладок' : (data.url || 'Закладка');
-          itemDescription.style.cssText = 'font-size:11px;color:var(--cr-secondary-text-color,#5f6368);overflow-wrap:anywhere;';
-          itemHeader.append(itemTitle, itemDescription);
-          editorContent.append(itemHeader);
+          itemTitle.style.cssText = 'font-size:15px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;color:var(--cr-primary-text-color,#202124);';
+          itemHeader.append(titleCaption, itemTitle);
+          if (node.isFolder) {
+            const itemDescription = document.createElement('div');
+            itemDescription.textContent = 'Папка панели закладок';
+            itemDescription.style.cssText = 'font-size:12px;color:var(--cr-secondary-text-color,#5f6368);';
+            itemHeader.append(itemDescription);
+          } else if (data.url) {
+            const contentCaption = document.createElement('div');
+            contentCaption.textContent = 'СОДЕРЖАНИЕ';
+            contentCaption.style.cssText = 'margin-top:3px;font-size:10px;font-weight:600;letter-spacing:.06em;color:var(--cr-secondary-text-color,#5f6368);';
+            const itemDescription = document.createElement('div');
+            let displayUrl = data.url;
+            try { displayUrl = decodeURI(data.url); } catch { /* Keep the canonical URL if decoding fails. */ }
+            itemDescription.textContent = displayUrl;
+            itemDescription.style.cssText = 'max-height:4.35em;overflow:hidden;font-size:12px;line-height:1.45;color:var(--cr-secondary-text-color,#5f6368);overflow-wrap:anywhere;word-break:break-word;';
+            itemHeader.append(contentCaption, itemDescription);
+            editorContent.append(itemHeader);
+            if (itemDescription.scrollHeight > itemDescription.clientHeight + 1) {
+              const disclosure = document.createElement('details');
+              disclosure.style.cssText = 'margin-top:-2px;font-size:11px;color:var(--cr-link-color,#1a73e8);';
+              const disclosureLabel = document.createElement('summary');
+              disclosureLabel.textContent = 'Показать полностью';
+              disclosureLabel.style.cssText = 'width:max-content;max-width:100%;cursor:pointer;user-select:none;';
+              disclosure.append(disclosureLabel);
+              disclosure.addEventListener('toggle', () => {
+                itemDescription.style.maxHeight = disclosure.open ? 'none' : '4.35em';
+                itemDescription.style.overflow = disclosure.open ? 'visible' : 'hidden';
+                disclosureLabel.textContent = disclosure.open ? 'Свернуть' : 'Показать полностью';
+              });
+              itemHeader.append(disclosure);
+            }
+          } else {
+            editorContent.append(itemHeader);
+          }
 
           const previewSection = document.createElement('section');
           previewSection.style.cssText = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 14px;padding:10px 12px;border:1px solid var(--cr-separator-color,#dadce0);border-radius:7px;';
           const previewCaption = document.createElement('span');
-          previewCaption.textContent = 'Предпросмотр';
+          previewCaption.textContent = 'Предпросмотр · наведите курсор';
           previewCaption.style.cssText = 'color:var(--cr-secondary-text-color,#5f6368);font-size:11px;';
           const previewItem = document.createElement('div');
-          previewItem.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:2px 6px;border-radius:5px;';
+          previewItem.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:2px 6px;border-radius:5px;cursor:default;transition:background-color 120ms ease;';
+          let previewHovered = false;
           const previewIcon = document.createElement('span');
           previewIcon.style.cssText = 'width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;flex:none;';
           const previewText = document.createElement('span');
@@ -906,7 +939,10 @@ def patch_bookmarks_webui(root: Path) -> None:
             previewText.style.display = showText.checked ? 'inline' : 'none';
             previewIcon.style.display = showIcon.checked ? 'inline-flex' : 'none';
             previewItem.style.color = textColor.value() || 'inherit';
-            previewItem.style.background = backgroundColor.value() || 'transparent';
+            const selectedHoverColor = backgroundColor.value();
+            previewItem.style.background = previewHovered && selectedHoverColor
+                ? 'color-mix(in srgb,' + selectedHoverColor + ' 30%,transparent)'
+                : 'transparent';
             previewItem.style.borderRadius = (cornerRadius.value() || '5') + 'px';
             previewItem.style.padding = (padding.value() || '2') + 'px ' + (padding.value() || '6') + 'px';
             previewItem.style.border = Number(borderWidth.value() || '0') > 0 && borderColor.value()
@@ -941,6 +977,14 @@ def patch_bookmarks_webui(root: Path) -> None:
               previewIcon.textContent = '🔖';
             }
           };
+          previewItem.addEventListener('mouseenter', () => {
+            previewHovered = true;
+            updatePreview();
+          });
+          previewItem.addEventListener('mouseleave', () => {
+            previewHovered = false;
+            updatePreview();
+          });
           updatePreview();
 
           const footerStatus = document.createElement('div');
