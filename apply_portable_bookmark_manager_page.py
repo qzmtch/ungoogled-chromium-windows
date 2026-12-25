@@ -347,6 +347,19 @@ void BookmarksMessageHandler::HandleSetPortableBookmarkAppearance(
     }
     set_value("portable.appearance.icon_file",
               base::NumberToString(node->id()) + ".png");
+
+    // The icon path stays the same when a user replaces a PNG. Without a
+    // metadata change BookmarkModel may not notify BookmarkBarView, leaving
+    // the old ImageModel on the existing button until a later favicon refresh.
+    std::string previous_revision;
+    node->GetMetaInfo("portable.appearance.icon_revision", &previous_revision);
+    int icon_revision = 0;
+    base::StringToInt(previous_revision, &icon_revision);
+    if (icon_revision < 0 || icon_revision >= 2000000000) {
+      icon_revision = 0;
+    }
+    updated["portable.appearance.icon_revision"] =
+        base::NumberToString(icon_revision + 1);
   }
 
   model->SetNodeMetaInfoMap(node, updated);
@@ -490,6 +503,26 @@ void BookmarkEditorView::TogglePortableBookmarkAppearancePanel() {
 
 
 def patch_bookmarks_webui(root: Path) -> None:
+    # The native Bookmark Manager router normally rewrites the query string
+    # to only its own q/id parameters. Preserve our appearance-mode flag while
+    # the overlay is active so normal startup routing does not close it.
+    router_rel = "chrome/browser/resources/bookmarks/router.ts"
+    router_path, router_source = read_source(root, router_rel)
+    router_marker = "PORTABLE_BOOKMARK_APPEARANCE_PRESERVE_QUERY_FLAG"
+    if router_marker not in router_source:
+        router_anchor = "    const queryParams = new URLSearchParams();\n"
+        router_addition = (
+            router_anchor
+            + "    // PORTABLE_BOOKMARK_APPEARANCE_PRESERVE_QUERY_FLAG\n"
+            + "    if (new URLSearchParams(location.search).get('portable-appearance') === 'manager') {\n"
+            + "      queryParams.set('portable-appearance', 'manager');\n"
+            + "    }\n"
+        )
+        router_source = replace_once(
+            router_source, router_anchor, router_addition,
+            f"{router_rel}: preserve appearance route query")
+    write_if_changed(router_path, router_path.read_text(encoding="utf-8"), router_source)
+
     rel = "chrome/browser/resources/bookmarks/app.ts"
     path, source = read_source(root, rel)
     if "sendWithPromise" not in source:
@@ -497,6 +530,12 @@ def patch_bookmarks_webui(root: Path) -> None:
         source = replace_once(source, anchor,
                               anchor + "import {sendWithPromise} from 'chrome://resources/js/cr.js';\n",
                               f"{rel}: sendWithPromise import")
+    if "import {CrRouter} from 'chrome://resources/js/cr_router.js';\n" not in source:
+        anchor = "import {assert} from 'chrome://resources/js/assert.js';\n"
+        source = replace_once(
+            source, anchor,
+            anchor + "import {CrRouter} from 'chrome://resources/js/cr_router.js';\n",
+            f"{rel}: Bookmark Manager router import")
     connected_marker = "PORTABLE_BOOKMARK_APPEARANCE_TAB_INIT_CALL"
     if connected_marker not in source:
         anchor = "    this.dndManager_ = new DndManager();\n    this.dndManager_.init();\n"
@@ -512,9 +551,18 @@ def patch_bookmarks_webui(root: Path) -> None:
     if (params.get('portable-appearance') !== 'manager' || !document.body) {
       return;
     }
+    if (document.getElementById('portable-bookmark-appearance-manager') ||
+        document.body.dataset['portableAppearanceManagerOpening'] === '1') {
+      return;
+    }
+    document.body.dataset['portableAppearanceManagerOpening'] = '1';
 
     try {
       const tree = await sendWithPromise('getPortableBookmarkTree') as PortableBookmarkTreeData | null;
+      if (new URLSearchParams(location.search).get('portable-appearance') !== 'manager') {
+        delete document.body.dataset['portableAppearanceManagerOpening'];
+        return;
+      }
       const localNodes = tree?.local || [];
       const accountNodes = tree?.account || [];
       const allNodes: PortableBookmarkTreeNode[] = [];
@@ -528,7 +576,31 @@ def patch_bookmarks_webui(root: Path) -> None:
       collect(accountNodes);
 
       const page = document.createElement('section');
+      page.id = 'portable-bookmark-appearance-manager';
+      page.dataset['dirty'] = '0';
+      page.dataset['selectedId'] = '';
       page.style.cssText = 'position:fixed;inset:0;z-index:10000;display:flex;flex-direction:column;overflow:hidden;background:var(--cr-card-background-color,#fff);color:var(--cr-primary-text-color,#202124);font:13px Arial,sans-serif;';
+      const interactionStyle = document.createElement('style');
+      interactionStyle.textContent = [
+        '#portable-bookmark-appearance-manager button { transition:background-color 120ms ease,border-color 120ms ease,filter 120ms ease,box-shadow 120ms ease; }',
+        '#portable-bookmark-appearance-manager button:not(.portable-manager-primary):hover:not(:disabled) { background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 9%,transparent) !important; border-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 28%,transparent); }',
+        '#portable-bookmark-appearance-manager button.portable-manager-primary:hover:not(:disabled) { filter:brightness(.92); box-shadow:0 1px 3px rgba(0,0,0,.18); }',
+        '#portable-bookmark-appearance-manager button:active:not(:disabled) { filter:brightness(.88); }',
+        '#portable-bookmark-appearance-manager button:focus-visible, #portable-bookmark-appearance-manager input:focus-visible, #portable-bookmark-appearance-manager select:focus-visible, #portable-bookmark-appearance-manager summary:focus-visible { outline:2px solid var(--cr-focus-outline-color,#1a73e8); outline-offset:2px; }',
+        '#portable-bookmark-appearance-manager input:not([type=checkbox]), #portable-bookmark-appearance-manager select, #portable-bookmark-appearance-manager textarea { transition:border-color 120ms ease,background-color 120ms ease,box-shadow 120ms ease; }',
+        '#portable-bookmark-appearance-manager input:not([type=checkbox]):hover, #portable-bookmark-appearance-manager select:hover, #portable-bookmark-appearance-manager textarea:hover { border-color:var(--cr-focus-outline-color,#1a73e8) !important; background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 8%,transparent) !important; }',
+        '#portable-bookmark-appearance-manager input:not([type=checkbox]):focus, #portable-bookmark-appearance-manager select:focus, #portable-bookmark-appearance-manager textarea:focus { border-color:var(--cr-focus-outline-color,#1a73e8) !important; box-shadow:0 0 0 1px var(--cr-focus-outline-color,#1a73e8); }',
+        '#portable-bookmark-appearance-manager .portable-manager-field { border-radius:6px; transition:background-color 120ms ease; }',
+        '#portable-bookmark-appearance-manager .portable-manager-field:hover { background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 3%,transparent); }',
+        '#portable-bookmark-appearance-manager input[type=checkbox] { accent-color:var(--cr-focus-outline-color,#1a73e8); cursor:pointer; }',
+        '#portable-bookmark-appearance-manager .portable-manager-checkbox { border-radius:5px; transition:background-color 120ms ease; }',
+        '#portable-bookmark-appearance-manager .portable-manager-checkbox:hover { background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 7%,transparent); }',
+        '#portable-bookmark-appearance-manager summary:hover { background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 8%,transparent); text-decoration:underline; }',
+        '#portable-bookmark-appearance-manager aside button { border-radius:5px; }',
+        '#portable-bookmark-appearance-manager aside button:hover:not(:disabled) { background-color:color-mix(in srgb,var(--cr-primary-text-color,#202124) 10%,transparent) !important; }',
+        '#portable-bookmark-appearance-manager button:disabled { opacity:.55; cursor:default; }',
+      ].join('\n');
+      page.append(interactionStyle);
       const header = document.createElement('header');
       header.style.cssText = 'height:54px;min-height:54px;box-sizing:border-box;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:0 18px;border-bottom:1px solid var(--cr-separator-color,#dadce0);';
       const heading = document.createElement('div');
@@ -580,7 +652,7 @@ def patch_bookmarks_webui(root: Path) -> None:
       let renderGeneration = 0;
       let onHashChange: () => void = () => {};
       let selectNode: (id: string, updateLocation: boolean) => Promise<void> = async () => {};
-      const markDirty = (): void => { dirty = true; };
+      const markDirty = (): void => { dirty = true; page.dataset['dirty'] = '1'; };
       const findNode = (nodes: PortableBookmarkTreeNode[], id: string): PortableBookmarkTreeNode|null => {
         for (const node of nodes) {
           if (node.id === id) return node;
@@ -594,6 +666,7 @@ def patch_bookmarks_webui(root: Path) -> None:
       const createTreeButton = (text: string): HTMLButtonElement => {
         const button = document.createElement('button');
         button.type = 'button';
+        button.className = 'portable-manager-button';
         button.textContent = text;
         button.style.cssText = 'border:0;background:transparent;color:inherit;font:inherit;cursor:pointer;';
         return button;
@@ -698,49 +771,24 @@ def patch_bookmarks_webui(root: Path) -> None:
           if (thisRender !== renderGeneration) return;
           if (!data || !data.id) throw new Error('Элемент закладок не найден');
           dirty = false;
+          page.dataset['dirty'] = '0';
           editorContent.replaceChildren();
           const itemHeader = document.createElement('div');
-          itemHeader.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin:0 0 14px;padding:12px 14px;border:1px solid var(--cr-separator-color,#dadce0);border-radius:8px;background:color-mix(in srgb,var(--cr-card-background-color,#fff) 96%,var(--cr-primary-text-color,#202124) 4%);';
-          const titleCaption = document.createElement('div');
-          titleCaption.textContent = 'НАЗВАНИЕ';
-          titleCaption.style.cssText = 'font-size:10px;font-weight:600;letter-spacing:.06em;color:var(--cr-secondary-text-color,#5f6368);';
+          itemHeader.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;margin:0 0 14px;padding:10px 12px;border:1px solid var(--cr-separator-color,#dadce0);border-radius:8px;background:color-mix(in srgb,var(--cr-card-background-color,#fff) 96%,var(--cr-primary-text-color,#202124) 4%);';
           const itemTitle = document.createElement('div');
           itemTitle.textContent = data.title || 'Без названия';
-          itemTitle.style.cssText = 'font-size:15px;line-height:1.4;font-weight:600;overflow-wrap:anywhere;color:var(--cr-primary-text-color,#202124);';
-          itemHeader.append(titleCaption, itemTitle);
-          if (node.isFolder) {
-            const itemDescription = document.createElement('div');
-            itemDescription.textContent = 'Папка панели закладок';
-            itemDescription.style.cssText = 'font-size:12px;color:var(--cr-secondary-text-color,#5f6368);';
-            itemHeader.append(itemDescription);
-          } else if (data.url) {
-            const contentCaption = document.createElement('div');
-            contentCaption.textContent = 'СОДЕРЖАНИЕ';
-            contentCaption.style.cssText = 'margin-top:3px;font-size:10px;font-weight:600;letter-spacing:.06em;color:var(--cr-secondary-text-color,#5f6368);';
+          itemTitle.style.cssText = 'min-width:0;font-size:15px;line-height:1.35;font-weight:600;overflow-wrap:anywhere;color:var(--cr-primary-text-color,#202124);';
+          itemHeader.append(itemTitle);
+          if (!node.isFolder && data.url) {
             const itemDescription = document.createElement('div');
             let displayUrl = data.url;
             try { displayUrl = decodeURI(data.url); } catch { /* Keep the canonical URL if decoding fails. */ }
             itemDescription.textContent = displayUrl;
-            itemDescription.style.cssText = 'max-height:4.35em;overflow:hidden;font-size:12px;line-height:1.45;color:var(--cr-secondary-text-color,#5f6368);overflow-wrap:anywhere;word-break:break-word;';
-            itemHeader.append(contentCaption, itemDescription);
-            editorContent.append(itemHeader);
-            if (itemDescription.scrollHeight > itemDescription.clientHeight + 1) {
-              const disclosure = document.createElement('details');
-              disclosure.style.cssText = 'margin-top:-2px;font-size:11px;color:var(--cr-link-color,#1a73e8);';
-              const disclosureLabel = document.createElement('summary');
-              disclosureLabel.textContent = 'Показать полностью';
-              disclosureLabel.style.cssText = 'width:max-content;max-width:100%;cursor:pointer;user-select:none;';
-              disclosure.append(disclosureLabel);
-              disclosure.addEventListener('toggle', () => {
-                itemDescription.style.maxHeight = disclosure.open ? 'none' : '4.35em';
-                itemDescription.style.overflow = disclosure.open ? 'visible' : 'hidden';
-                disclosureLabel.textContent = disclosure.open ? 'Свернуть' : 'Показать полностью';
-              });
-              itemHeader.append(disclosure);
-            }
-          } else {
-            editorContent.append(itemHeader);
+            itemDescription.title = displayUrl;
+            itemDescription.style.cssText = 'display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.45;color:var(--cr-secondary-text-color,#5f6368);';
+            itemHeader.append(itemDescription);
           }
+          editorContent.append(itemHeader);
 
           const previewSection = document.createElement('section');
           previewSection.style.cssText = 'display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin:0 0 14px;padding:10px 12px;border:1px solid var(--cr-separator-color,#dadce0);border-radius:7px;';
@@ -748,7 +796,7 @@ def patch_bookmarks_webui(root: Path) -> None:
           previewCaption.textContent = 'Предпросмотр · наведите курсор';
           previewCaption.style.cssText = 'color:var(--cr-secondary-text-color,#5f6368);font-size:11px;';
           const previewItem = document.createElement('div');
-          previewItem.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:28px;padding:2px 6px;border-radius:5px;cursor:default;transition:background-color 120ms ease;';
+          previewItem.style.cssText = 'display:inline-flex;box-sizing:border-box;align-items:center;gap:6px;min-height:28px;padding:2px 6px;border:1px solid transparent;border-radius:5px;background-origin:border-box;background-clip:border-box;cursor:default;transition:background-color 120ms ease;';
           let previewHovered = false;
           const previewIcon = document.createElement('span');
           previewIcon.style.cssText = 'width:20px;height:20px;display:inline-flex;align-items:center;justify-content:center;flex:none;';
@@ -762,7 +810,8 @@ def patch_bookmarks_webui(root: Path) -> None:
           options.style.cssText = 'display:flex;flex-wrap:wrap;gap:5px 16px;margin:0 0 14px;padding:0 2px;';
           const makeCheck = (labelText: string, checked: boolean): HTMLInputElement => {
             const wrapper = document.createElement('label');
-            wrapper.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:25px;cursor:pointer;';
+            wrapper.className = 'portable-manager-checkbox';
+            wrapper.style.cssText = 'display:inline-flex;align-items:center;gap:6px;min-height:25px;padding:0 4px;cursor:pointer;';
             const input = document.createElement('input');
             input.type = 'checkbox';
             input.checked = checked;
@@ -783,7 +832,8 @@ def patch_bookmarks_webui(root: Path) -> None:
           editorContent.append(fields);
           const makeField = (labelText: string, control: HTMLElement): HTMLLabelElement => {
             const wrapper = document.createElement('label');
-            wrapper.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;';
+            wrapper.className = 'portable-manager-field';
+            wrapper.style.cssText = 'display:flex;flex-direction:column;gap:4px;min-width:0;padding:3px;border-radius:6px;';
             const caption = document.createElement('span');
             caption.textContent = labelText;
             caption.style.cssText = 'font-size:11px;color:var(--cr-secondary-text-color,#5f6368);';
@@ -846,7 +896,7 @@ def patch_bookmarks_webui(root: Path) -> None:
           };
 
           const textColor = makeColor('Цвет текста', data.textColor);
-          const backgroundColor = makeColor('Фон при наведении', data.backgroundColor);
+          const backgroundColor = makeColor('Цвет фона', data.backgroundColor);
           const fontSize = makeNumber('Размер шрифта', data.fontSize, 8, 24);
           const cornerRadius = makeNumber('Скругление', data.cornerRadius, 0, 12);
           const borderColor = makeColor('Цвет рамки', data.borderColor);
@@ -939,11 +989,14 @@ def patch_bookmarks_webui(root: Path) -> None:
             previewText.style.display = showText.checked ? 'inline' : 'none';
             previewIcon.style.display = showIcon.checked ? 'inline-flex' : 'none';
             previewItem.style.color = textColor.value() || 'inherit';
-            const selectedHoverColor = backgroundColor.value();
-            previewItem.style.background = previewHovered && selectedHoverColor
-                ? 'color-mix(in srgb,' + selectedHoverColor + ' 30%,transparent)'
-                : 'transparent';
-            previewItem.style.borderRadius = (cornerRadius.value() || '5') + 'px';
+            const selectedBackgroundColor = backgroundColor.value();
+            previewItem.style.background = selectedBackgroundColor || 'transparent';
+            if (previewHovered) {
+              previewItem.style.background = selectedBackgroundColor
+                  ? 'color-mix(in srgb,' + selectedBackgroundColor + ' 92%,black 8%)'
+                  : 'color-mix(in srgb,var(--cr-primary-text-color,#202124) 8%,transparent)';
+            }
+            previewItem.style.borderRadius = (cornerRadius.value() || '3') + 'px';
             previewItem.style.padding = (padding.value() || '2') + 'px ' + (padding.value() || '6') + 'px';
             previewItem.style.border = Number(borderWidth.value() || '0') > 0 && borderColor.value()
                 ? borderWidth.value() + 'px solid ' + borderColor.value()
@@ -996,6 +1049,7 @@ def patch_bookmarks_webui(root: Path) -> None:
           resetButton.style.cssText += buttonStyle;
           resetButton.addEventListener('click', () => { void renderEditor(node); });
           const saveButton = createTreeButton('Сохранить');
+          saveButton.classList.add('portable-manager-primary');
           saveButton.style.cssText += primaryButtonStyle;
           saveButton.addEventListener('click', async () => {
             if (!showIcon.checked && !showText.checked) {
@@ -1024,6 +1078,7 @@ def patch_bookmarks_webui(root: Path) -> None:
               }) as boolean;
               if (!saved) throw new Error('Не удалось сохранить оформление. Проверьте значения полей.');
               dirty = false;
+              page.dataset['dirty'] = '0';
               removeIcon = false;
               status.style.color = 'var(--cr-success-color,#188038)';
               status.textContent = 'Оформление сохранено';
@@ -1051,7 +1106,9 @@ def patch_bookmarks_webui(root: Path) -> None:
         if (!node) return;
         if (dirty && !window.confirm('Есть несохранённые изменения. Переключиться без сохранения?')) return;
         selectedId = id;
+        page.dataset['selectedId'] = id;
         dirty = false;
+        page.dataset['dirty'] = '0';
         if (updateLocation) {
           window.history.replaceState({}, '', location.pathname + location.search + '#' + encodeURIComponent(id));
         }
@@ -1059,6 +1116,11 @@ def patch_bookmarks_webui(root: Path) -> None:
         await renderEditor(node);
       };
       onHashChange = (): void => {
+        // Bookmark Manager's own router also changes the URL fragment/query.
+        // Only consume hash changes while our custom manager route is active.
+        if (new URLSearchParams(location.search).get('portable-appearance') !== 'manager') {
+          return;
+        }
         const id = decodeURIComponent(location.hash.replace(/^#/, ''));
         if (!id || id === selectedId) return;
         const previousId = selectedId;
@@ -1069,8 +1131,55 @@ def patch_bookmarks_webui(root: Path) -> None:
           }
         });
       };
+      (page as HTMLElement & {portableBookmarkHashChange?: () => void}).portableBookmarkHashChange = onHashChange;
       window.addEventListener('hashchange', onHashChange);
 
+      // The manager UI is currently hosted over chrome://bookmarks. When the
+      // native Bookmark Manager changes away from our query route, remove the
+      // overlay instead of interpreting its folder URL as a bookmark ID. Keep
+      // this one watcher alive so Back can restore the appearance page.
+      if (document.documentElement.dataset['portableAppearanceRouteWatcher'] !== '1') {
+        document.documentElement.dataset['portableAppearanceRouteWatcher'] = '1';
+        const handleManagerRouteChange = (): void => {
+          const isAppearanceRoute =
+              new URLSearchParams(location.search).get('portable-appearance') === 'manager';
+          const currentPage = document.getElementById('portable-bookmark-appearance-manager');
+          if (!isAppearanceRoute && currentPage) {
+            if (currentPage.dataset['dirty'] === '1' &&
+                !window.confirm('Есть несохранённые изменения. Покинуть оформление без сохранения?')) {
+              const restoreId = currentPage.dataset['selectedId'] || selectedId;
+              window.history.replaceState(
+                  {}, '', location.pathname + '?portable-appearance=manager#' + encodeURIComponent(restoreId));
+              return;
+            }
+            const currentHashChange = (currentPage as HTMLElement & {portableBookmarkHashChange?: () => void}).portableBookmarkHashChange;
+            if (currentHashChange) {
+              window.removeEventListener('hashchange', currentHashChange);
+            }
+            currentPage.remove();
+            delete document.body.dataset['portableAppearanceManagerOpening'];
+            return;
+          }
+          if (isAppearanceRoute && !currentPage &&
+              document.body.dataset['portableAppearanceManagerOpening'] !== '1') {
+            void this.initializePortableAppearanceEditor_();
+          }
+        };
+        window.addEventListener('hashchange', handleManagerRouteChange);
+        window.addEventListener('popstate', handleManagerRouteChange);
+        CrRouter.getInstance().addEventListener(
+            'cr-router-query-params-changed', handleManagerRouteChange);
+      }
+
+      // The request may have completed just as the browser navigated to the
+      // native manager; do not attach the overlay to the wrong route.
+      if (new URLSearchParams(location.search).get('portable-appearance') !== 'manager') {
+        delete document.body.dataset['portableAppearanceManagerOpening'];
+        page.remove();
+        window.removeEventListener('hashchange', onHashChange);
+        return;
+      }
+      delete document.body.dataset['portableAppearanceManagerOpening'];
       renderTree();
       const requestedId = decodeURIComponent(location.hash.replace(/^#/, ''));
       const requestedNode = findAnyNode(requestedId);
@@ -1081,7 +1190,12 @@ def patch_bookmarks_webui(root: Path) -> None:
         showEmptyEditor('Добавьте закладку или папку на панель закладок, чтобы настроить её оформление.');
       }
     } catch (error) {
+      delete document.body.dataset['portableAppearanceManagerOpening'];
+      if (new URLSearchParams(location.search).get('portable-appearance') !== 'manager') {
+        return;
+      }
       const message = document.createElement('div');
+      message.id = 'portable-bookmark-appearance-manager-error';
       message.style.cssText = 'position:fixed;inset:0;z-index:10000;padding:24px;background:var(--cr-card-background-color,#fff);color:var(--cr-primary-text-color,#202124);font:14px Arial,sans-serif;';
       message.textContent = error instanceof Error ? error.message : String(error);
       document.body.append(message);
