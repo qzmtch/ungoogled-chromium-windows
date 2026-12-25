@@ -146,65 +146,103 @@ def patch_background_and_autohide(root: Path) -> None:
     anchor = '#include "chrome/browser/ui/views/bookmarks/bookmark_bar_view.h"\n'
     for include in (
         '#include "base/functional/bind.h"\n',
+        '#include "cc/paint/paint_flags.h"\n',
+        '#include "ui/gfx/canvas.h"\n',
         '#include "ui/gfx/geometry/size_f.h"\n',
+        '#include "ui/views/background.h"\n',
+        '#include "ui/views/controls/button/button.h"\n',
         '#include "ui/views/animation/ink_drop.h"\n',
         '#include "ui/views/animation/ink_drop_host.h"\n',
         '#include "ui/views/animation/ink_drop_highlight.h"\n',
     ):
         source = ensure_include(source, include, anchor, f"{rel}: {include.strip()}")
-    marker = "PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR"
-    replacement = (
-        "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
+
+    helper_marker = "PORTABLE_BOOKMARK_APPEARANCE_BACK_LAYER_BACKGROUND_CLASS"
+    helper = r'''// PORTABLE_BOOKMARK_APPEARANCE_BACK_LAYER_BACKGROUND_CLASS
+class PortableBookmarkHoverBackground final : public views::Background {
+ public:
+  PortableBookmarkHoverBackground(SkColor color, int radius)
+      : color_(color), radius_(radius) {}
+
+  void Paint(gfx::Canvas* canvas, views::View* view) const override {
+    const gfx::Rect bounds = view->GetLocalBounds();
+    cc::PaintFlags background_flags;
+    background_flags.setColor(color_);
+    background_flags.setStyle(cc::PaintFlags::kFill_Style);
+    background_flags.setAntiAlias(true);
+    // The configured background is a normal-state fill, not hover-only.
+    canvas->DrawRoundRect(bounds, radius_, background_flags);
+
+    const views::Button* button = views::Button::AsButton(view);
+    if (!button ||
+        (button->GetState() != views::Button::STATE_HOVERED &&
+         button->GetState() != views::Button::STATE_PRESSED)) {
+      return;
+    }
+    // A subtle state tint is painted on the same background layer, before
+    // the bookmark's icon and text are drawn.
+    cc::PaintFlags hover_flags;
+    hover_flags.setColor(SkColorSetA(SK_ColorBLACK, 0x14));
+    hover_flags.setStyle(cc::PaintFlags::kFill_Style);
+    hover_flags.setAntiAlias(true);
+    canvas->DrawRoundRect(bounds, radius_, hover_flags);
+  }
+
+ private:
+  const SkColor color_;
+  const int radius_;
+};'''
+    if helper_marker not in source:
+        namespace_anchor = "namespace {\n"
+        if namespace_anchor not in source:
+            raise RuntimeError(f"{rel}: anonymous namespace anchor not found for hover background")
+        source = source.replace(namespace_anchor, namespace_anchor + helper + "\n\n", 1)
+    elif "class PortableBookmarkHoverBackground final" not in source:
+        raise RuntimeError(f"{rel}: hover background marker exists without its class")
+
+    setup_marker = "PORTABLE_BOOKMARK_APPEARANCE_BACK_LAYER_BACKGROUND_SETUP"
+    setup = (
+        "// PORTABLE_BOOKMARK_APPEARANCE_BACK_LAYER_BACKGROUND_SETUP\n"
+        "    const int radius = read_appearance_int(\"portable.appearance.corner_radius\", 3, 0, 12);\n"
+        "    button->SetBackground(\n"
+        "        std::make_unique<PortableBookmarkHoverBackground>(custom_background, radius));\n"
         "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
-        "      ink_drop->SetCreateHighlightCallback(base::BindRepeating(\n"
-        "          [](views::View* host, SkColor hover_color) {\n"
-        "            auto highlight = std::make_unique<views::InkDropHighlight>(\n"
-        "                gfx::SizeF(host->size()),\n"
-        "                SkColorSetA(hover_color, 0x4D));\n"
-        "            highlight->set_visible_opacity(1.0f);\n"
-        "            return highlight;\n"
-        "          },\n"
-        "          button, custom_background));\n"
+        "      ink_drop->SetShowHighlightOnHover(false);\n"
         "    }"
     )
-    if marker not in source:
-        pattern = re.compile(
-            r'const int radius = read_appearance_int\(\s*'
-            r'"portable\.appearance\.corner_radius",\s*3,\s*0,\s*12\);\s*'
-            r'button->SetBackground\(views::CreateRoundedRectBackground\(custom_background, radius\)\);'
-        )
-        source, count = pattern.subn(replacement, source, count=1)
-        if count != 1:
-            raise RuntimeError(f"{rel}: could not replace rectangular background with hover-pill color")
-    else:
-        marker_start = source.find(marker)
-        marker_end = source.find("    }", source.find("if (auto* ink_drop", marker_start))
-        if marker_end < 0:
-            raise RuntimeError(f"{rel}: hover-pill marker block is incomplete")
-        current_block = source[marker_start:marker_end + 5]
-        if "SetCreateHighlightCallback" not in current_block:
-            if "SetBaseColor(custom_background)" not in current_block:
-                raise RuntimeError(f"{rel}: existing hover-pill block is unrecognized")
-            old_block = (
-                "// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR\n"
-                "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
-                "      ink_drop->SetBaseColor(custom_background);\n"
-                "    }"
+
+    if setup_marker not in source:
+        if "PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR" in source:
+            marker_pos = source.index("// PORTABLE_BOOKMARK_APPEARANCE_HOVER_PILL_COLOR")
+            old_if = "if (auto* ink_drop = views::InkDrop::Get(button)) {"
+            if old_if not in source[marker_pos:marker_pos + 250]:
+                raise RuntimeError(f"{rel}: old hover overlay marker is not adjacent to its InkDrop block")
+            block_start, block_end = function_bounds(
+                source, old_if, f"{rel}: old foreground InkDrop hover block"
             )
-            if old_block not in source:
-                raise RuntimeError(f"{rel}: legacy SetBaseColor hover block changed")
-            source = source.replace(old_block, replacement, 1)
-    # Convert the previous opaque highlight when this processor is rerun over
-    # an already transformed source tree.
-    opaque_alpha = "SkColorSetA(hover_color, SK_AlphaOPAQUE)"
-    if opaque_alpha in source:
-        source = source.replace(opaque_alpha, "SkColorSetA(hover_color, 0x4D)", 1)
-    marker_start = source.find(marker)
-    marker_block = source[marker_start:marker_start + 700]
-    if "SetCreateHighlightCallback" not in marker_block:
-        raise RuntimeError(f"{rel}: hover pill callback was not installed")
-    if "SkColorSetA(hover_color, 0x4D)" not in marker_block:
-        raise RuntimeError(f"{rel}: hover pill is not using the readable translucent fill")
+            source = source[:marker_pos] + setup + source[block_end:]
+        else:
+            pattern = re.compile(
+                r'const int radius = read_appearance_int\(\s*'
+                r'"portable\.appearance\.corner_radius",\s*3,\s*0,\s*12\);\s*'
+                r'button->SetBackground\(views::CreateRoundedRectBackground\(custom_background, radius\)\);'
+            )
+            source, count = pattern.subn(setup, source, count=1)
+            if count != 1:
+                raise RuntimeError(f"{rel}: could not replace bookmark button background")
+    else:
+        if "SetShowHighlightOnHover(false)" not in source:
+            raise RuntimeError(f"{rel}: back-layer setup is missing InkDrop hover suppression")
+
+    if "SetCreateHighlightCallback" in source:
+        raise RuntimeError(f"{rel}: foreground hover highlight callback remains")
+    if "SetBaseColor(custom_background)" in source:
+        raise RuntimeError(f"{rel}: legacy InkDrop hover color remains")
+    if setup_marker not in source or "std::make_unique<PortableBookmarkHoverBackground>" not in source:
+        raise RuntimeError(f"{rel}: native back-layer hover background was not installed")
+    if ("canvas->DrawRoundRect(bounds, radius_, background_flags);" not in source or
+            "canvas->DrawRoundRect(bounds, radius_, hover_flags);" not in source):
+        raise RuntimeError(f"{rel}: normal and hover fills must cover the full button bounds")
     write_if_changed(path, path.read_text(encoding="utf-8"), source)
 
     restore_event_monitor_bookmark_bar_autohide(root)
