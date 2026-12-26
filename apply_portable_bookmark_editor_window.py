@@ -207,7 +207,7 @@ class PortableBookmarkHoverBackground final : public views::Background {
         "    button->SetBackground(\n"
         "        std::make_unique<PortableBookmarkHoverBackground>(custom_background, radius));\n"
         "    if (auto* ink_drop = views::InkDrop::Get(button)) {\n"
-        "      ink_drop->SetShowHighlightOnHover(false);\n"
+        "      ink_drop->GetInkDrop()->SetShowHighlightOnHover(false);\n"
         "    }"
     )
 
