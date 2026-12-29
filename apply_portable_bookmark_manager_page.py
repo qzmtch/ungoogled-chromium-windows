@@ -339,7 +339,7 @@ void BookmarksMessageHandler::HandleSetPortableBookmarkAppearance(
     };
     const uint32_t width = read_dimension(16);
     const uint32_t height = read_dimension(20);
-    if (!width || !height || width > 24 || height > 24 ||
+    if (!width || !height || width > 20 || height > 20 ||
         !base::CreateDirectory(icon_directory) ||
         !base::WriteFile(icon_path, png_data)) {
       ResolveJavascriptCallback(callback_id, base::Value(false));
@@ -784,8 +784,35 @@ def patch_bookmarks_webui(root: Path) -> None:
             let displayUrl = data.url;
             try { displayUrl = decodeURI(data.url); } catch { /* Keep the canonical URL if decoding fails. */ }
             itemDescription.textContent = displayUrl;
-            itemDescription.title = displayUrl;
-            itemDescription.style.cssText = 'display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.45;color:var(--cr-secondary-text-color,#5f6368);';
+            itemDescription.title = 'Нажмите, чтобы показать полный адрес';
+            itemDescription.setAttribute('role', 'button');
+            itemDescription.setAttribute('aria-label', 'Показать полный адрес закладки');
+            itemDescription.setAttribute('aria-expanded', 'false');
+            itemDescription.tabIndex = 0;
+            itemDescription.style.cssText = 'display:block;width:100%;min-width:0;max-width:100%;box-sizing:border-box;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.45;color:var(--cr-secondary-text-color,#5f6368);cursor:pointer;';
+            let urlExpanded = false;
+            const setUrlExpanded = (expanded: boolean): void => {
+              urlExpanded = expanded;
+              itemDescription.style.whiteSpace = expanded ? 'normal' : 'nowrap';
+              itemDescription.style.textOverflow = expanded ? 'clip' : 'ellipsis';
+              itemDescription.style.overflow = expanded ? 'visible' : 'hidden';
+              itemDescription.style.overflowWrap = expanded ? 'anywhere' : 'normal';
+              itemDescription.setAttribute('aria-expanded', String(expanded));
+              itemDescription.setAttribute('aria-label', expanded
+                  ? 'Свернуть полный адрес закладки'
+                  : 'Показать полный адрес закладки');
+              itemDescription.title = expanded
+                  ? 'Нажмите, чтобы свернуть адрес'
+                  : 'Нажмите, чтобы показать полный адрес';
+            };
+            const toggleUrl = (): void => setUrlExpanded(!urlExpanded);
+            itemDescription.addEventListener('click', toggleUrl);
+            itemDescription.addEventListener('keydown', (event: KeyboardEvent) => {
+              if (event.key === 'Enter' || event.key === ' ') {
+                event.preventDefault();
+                toggleUrl();
+              }
+            });
             itemHeader.append(itemDescription);
           }
           editorContent.append(itemHeader);
@@ -877,17 +904,45 @@ def patch_bookmarks_webui(root: Path) -> None:
             group.append(picker, valueInput, reset);
             return {element: makeField(labelText, group), value: () => valueInput.value.trim()};
           };
+          const getDropdownTheme = (): {scheme: string, background: string, foreground: string} => {
+            const rootStyle = window.getComputedStyle(document.documentElement);
+            const pageStyle = window.getComputedStyle(page);
+            const background = rootStyle.getPropertyValue('--cr-menu-background-color').trim() ||
+                rootStyle.getPropertyValue('--cr-card-background-color').trim() ||
+                pageStyle.backgroundColor || '#ffffff';
+            const foreground = rootStyle.getPropertyValue('--cr-primary-text-color').trim() ||
+                pageStyle.color || '#202124';
+            const rgb = background.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i);
+            const inferredScheme = rgb
+                ? (0.2126 * Number(rgb[1]) + 0.7152 * Number(rgb[2]) + 0.0722 * Number(rgb[3]) < 128 ? 'dark' : 'light')
+                : (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+            const declaredScheme = rootStyle.colorScheme.trim().toLowerCase();
+            const scheme = declaredScheme === 'dark' || declaredScheme === 'light'
+                ? declaredScheme
+                : inferredScheme;
+            return {scheme, background, foreground};
+          };
           const makeNumber = (labelText: string, initialValue: string, minimum: number, maximum: number): {element: HTMLElement, value: () => string} => {
             const select = document.createElement('select');
             select.style.cssText = fieldStyle;
+            const dropdownTheme = getDropdownTheme();
+            select.style.colorScheme = dropdownTheme.scheme;
+            select.style.backgroundColor = dropdownTheme.background;
+            select.style.color = dropdownTheme.foreground;
+            const applyOptionTheme = (option: HTMLOptionElement): void => {
+              option.style.backgroundColor = dropdownTheme.background;
+              option.style.color = dropdownTheme.foreground;
+            };
             const defaultOption = document.createElement('option');
             defaultOption.value = '';
             defaultOption.textContent = 'По умолчанию';
+            applyOptionTheme(defaultOption);
             select.append(defaultOption);
             for (let value = minimum; value <= maximum; value++) {
               const option = document.createElement('option');
               option.value = String(value);
               option.textContent = String(value);
+              applyOptionTheme(option);
               select.append(option);
             }
             select.value = initialValue || '';
@@ -906,13 +961,13 @@ def patch_bookmarks_webui(root: Path) -> None:
           const iconField = document.createElement('div');
           iconField.style.cssText = 'display:flex;flex-direction:column;gap:7px;margin-top:12px;';
           const iconCaption = document.createElement('span');
-          iconCaption.textContent = 'Своя PNG-иконка (до 24×24 px, максимум 2 МБ)';
+          iconCaption.textContent = 'Своя PNG-иконка (до 20×20 px, максимум 2 МБ)';
           iconCaption.style.cssText = 'font-size:11px;color:var(--cr-secondary-text-color,#5f6368);';
           const iconControls = document.createElement('div');
           iconControls.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
           const iconPreview = document.createElement('img');
           iconPreview.alt = 'Предпросмотр PNG';
-          iconPreview.style.cssText = 'width:24px;height:24px;object-fit:contain;';
+          iconPreview.style.cssText = 'width:20px;height:20px;object-fit:contain;';
           let iconData = data.iconData || '';
           let removeIcon = false;
           const fileInput = document.createElement('input');
@@ -955,8 +1010,8 @@ def patch_bookmarks_webui(root: Path) -> None:
                   (bytes[offset + 2]! << 8) + bytes[offset + 3]!;
               const width = read32(16);
               const height = read32(20);
-              if (!width || !height || width > 24 || height > 24) {
-                throw new Error('Размер изображения должен быть не больше 24×24');
+              if (!width || !height || width > 20 || height > 20) {
+                throw new Error('Размер изображения должен быть не больше 20×20');
               }
               const dataUrl = await new Promise<string>((resolve, reject) => {
                 const reader = new FileReader();
@@ -1009,7 +1064,7 @@ def patch_bookmarks_webui(root: Path) -> None:
             if (iconData) {
               const image = document.createElement('img');
               image.src = 'data:image/png;base64,' + iconData;
-              image.style.cssText = 'width:24px;height:24px;object-fit:contain;';
+              image.style.cssText = 'width:20px;height:20px;object-fit:contain;';
               previewIcon.append(image);
             } else if (node.isFolder) {
               previewIcon.textContent = '📁';
