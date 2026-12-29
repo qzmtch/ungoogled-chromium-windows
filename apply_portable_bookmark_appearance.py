@@ -451,7 +451,7 @@ bool BookmarkEditorView::SavePortableBookmarkAppearance() {
     };
     const uint32_t png_width = read_png_dimension(16);
     const uint32_t png_height = read_png_dimension(20);
-    if (png_width == 0 || png_height == 0 || png_width > 24 || png_height > 24) {
+    if (png_width == 0 || png_height == 0 || png_width > 20 || png_height > 20) {
       portable_icon_path_->SetInvalid(true);
       return false;
     }
@@ -630,6 +630,7 @@ def patch_bookmark_bar(root: Path) -> None:
         '#include "base/strings/string_number_conversions.h"\n',
         '#include "base/strings/string_util.h"\n',
         '#include "ui/gfx/font.h"\n',
+        '#include "ui/gfx/geometry/size.h"\n',
         '#include "ui/gfx/geometry/vector2d.h"\n',
         '#include "ui/gfx/image/image.h"\n',
         '#include "ui/base/models/image_model.h"\n',
@@ -638,6 +639,7 @@ def patch_bookmark_bar(root: Path) -> None:
         '#include "ui/views/background.h"\n',
         '#include "ui/views/border.h"\n',
         '#include "ui/views/controls/label.h"\n',
+        '#include "ui/views/controls/image_view.h"\n',
     ):
         source = add_include(source, include, main_include, f"{rel}: {include.strip()}")
 
@@ -659,16 +661,44 @@ def patch_bookmark_bar(root: Path) -> None:
   }
 
 """
+    icon_method = """  // PORTABLE_BOOKMARK_APPEARANCE_ICON_SIZE_METHOD
+  void SetPortableAppearanceIconMaximumSize(int maximum_size) {
+    auto* image_view = static_cast<views::ImageView*>(image_container_view());
+    if (!image_view || maximum_size <= 0) {
+      return;
+    }
+    const gfx::Size source_size = image_view->GetImage().size();
+    const int largest_dimension =
+        std::max(source_size.width(), source_size.height());
+    if (source_size.IsEmpty() || largest_dimension <= maximum_size) {
+      return;
+    }
+    const gfx::Size fitted_size(
+        std::max(1, (source_size.width() * maximum_size + largest_dimension / 2) /
+                        largest_dimension),
+        std::max(1, (source_size.height() * maximum_size + largest_dimension / 2) /
+                        largest_dimension));
+    image_view->SetImageSize(fitted_size);
+  }
+
+"""
+
     if "class BookmarkButtonBase" in source:
         source = insert_public_class_method(
             source, "BookmarkButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_FONT_METHOD",
             font_method, f"{rel}: BookmarkButtonBase font method"
+        )
+        source = insert_public_class_method(
+            source, "BookmarkButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_ICON_SIZE_METHOD",
+            icon_method, f"{rel}: BookmarkButtonBase icon presentation method"
         )
     else:
         rel_button_h = "chrome/browser/ui/views/bookmarks/bookmark_button.h"
         button_h_path, button_h = read_source(root, rel_button_h)
         for include in (
             '#include "ui/gfx/font.h"\n',
+            '#include "ui/gfx/geometry/size.h"\n',
+            '#include "ui/views/controls/image_view.h"\n',
             '#include "ui/views/controls/label.h"\n',
         ):
             if include not in button_h:
@@ -680,6 +710,10 @@ def patch_bookmark_bar(root: Path) -> None:
         button_h = insert_public_class_method(
             button_h, "BookmarkButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_FONT_METHOD",
             font_method, f"{rel_button_h}: BookmarkButtonBase font method"
+        )
+        button_h = insert_public_class_method(
+            button_h, "BookmarkButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_ICON_SIZE_METHOD",
+            icon_method, f"{rel_button_h}: BookmarkButtonBase icon presentation method"
         )
         write_if_changed(button_h_path, button_h_path.read_text(encoding="utf-8"), button_h)
         bookmark_button_include = '#include "chrome/browser/ui/views/bookmarks/bookmark_button.h"\n'
@@ -710,6 +744,10 @@ def patch_bookmark_bar(root: Path) -> None:
             "PORTABLE_BOOKMARK_APPEARANCE_MENU_FONT_METHOD", menu_method,
             f"{rel}: BookmarkMenuButtonBase font method"
         )
+        source = insert_public_class_method(
+            source, "BookmarkMenuButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_ICON_SIZE_METHOD",
+            icon_method, f"{rel}: BookmarkMenuButtonBase icon presentation method"
+        )
     else:
         # Newer Chromium revisions moved this class into its own header.
         rel_menu_h = "chrome/browser/ui/views/bookmarks/bookmark_menu_button_base.h"
@@ -722,10 +760,22 @@ def patch_bookmark_bar(root: Path) -> None:
             menu_header, '#include "ui/views/controls/label.h"\n',
             f"{rel_menu_h}: Views label include"
         )
+        menu_header = add_include_to_include_block(
+            menu_header, '#include "ui/gfx/geometry/size.h"\n',
+            f"{rel_menu_h}: gfx size include"
+        )
+        menu_header = add_include_to_include_block(
+            menu_header, '#include "ui/views/controls/image_view.h"\n',
+            f"{rel_menu_h}: ImageView include"
+        )
         menu_header = insert_public_class_method(
             menu_header, "BookmarkMenuButtonBase",
             "PORTABLE_BOOKMARK_APPEARANCE_MENU_FONT_METHOD", menu_method,
             f"{rel_menu_h}: BookmarkMenuButtonBase font method"
+        )
+        menu_header = insert_public_class_method(
+            menu_header, "BookmarkMenuButtonBase", "PORTABLE_BOOKMARK_APPEARANCE_ICON_SIZE_METHOD",
+            icon_method, f"{rel_menu_h}: BookmarkMenuButtonBase icon presentation method"
         )
         write_if_changed(menu_path, menu_path.read_text(encoding="utf-8"), menu_header)
         menu_base_include = '#include "chrome/browser/ui/views/bookmarks/bookmark_menu_button_base.h"\n'
@@ -898,6 +948,11 @@ void BookmarkBarView::BookmarkMetaInfoChanged(BookmarkModel* model,
         if (!custom_icon.IsEmpty()) {
           button->SetImageModel(views::Button::STATE_NORMAL,
                                 ui::ImageModel::FromImage(custom_icon));
+          if (node->is_url()) {
+            static_cast<BookmarkButtonBase*>(button)->SetPortableAppearanceIconMaximumSize(20);
+          } else {
+            static_cast<BookmarkMenuButtonBase*>(button)->SetPortableAppearanceIconMaximumSize(20);
+          }
         }
       }
     }
